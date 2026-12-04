@@ -847,8 +847,15 @@ async function paddleWords(src, opts) {
     try { r = await ppReadBox(src, b, o.maxWidth); } catch (e) { continue; }
     if (!r.text) continue;
     if (o.minConfidence != null && r.confidence < o.minConfidence) continue;
-    /* parseOrderScreen drops words under confidence 25, so report 0-100 like Tesseract does */
-    words.push({text: r.text, bbox: {x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1}, confidence: Math.round(r.confidence * 100)});
+    /* the row parser works on word boxes, the detector gives text lines: split the line into
+       tokens and spread them across the line box so name/price/qty columns still line up */
+    const toks = r.text.split(/\s+/).filter(Boolean);
+    const n = toks.length || 1;
+    const bw = b.x1 - b.x0;
+    for (let i = 0; i < toks.length; i++) {
+      const x0 = b.x0 + (i * bw) / n, x1 = b.x0 + ((i + 1) * bw) / n;
+      words.push({text: toks[i], bbox: {x0, y0: b.y0, x1, y1: b.y1}, confidence: Math.round(r.confidence * 100)});
+    }
   }
   return words;
 }
@@ -1820,4 +1827,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-</html>
+    </html>
