@@ -1225,18 +1225,6 @@ async function runScanLocal() {
         let t = d1.text || '';
         let words = wordsFromData(d1);
         const order1 = parseOrderScreen(words, S.data.orderPriceMode || 'line');
-        if (order1 && order1.rows && order1.rows.length) {
-          for (const r of order1.rows) {
-            if (!r.box) continue;
-            try {
-              const got = (await cropDigits(T, p1 ? p1.url : sc.images[i], r.box, 8)).replace(/[^0-9.]/g, '');
-              const v = parseFloat(got);
-              const okRange = isFinite(v) && v > 0 && v < 20000;
-              const near = okRange && (!r.price || Math.abs(v - r.price) / Math.max(r.price, 1) <= 0.25);
-              if (near) { r.price = Math.round(v * 100) / 100; r.crop = true; }
-            } catch (e) {}
-          }
-        }
         let rc = null;
         if (order1 && order1.rows.length >= 2) {
           // second pass at a bigger scale: some prices drop out at any single scale
@@ -1617,4 +1605,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-                </html>
+          </html>
