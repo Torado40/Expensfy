@@ -1356,7 +1356,8 @@ function parseOrderScreen(words, priceMode) {
 // ---------- order screen from line-level boxes (Paddle): fixed field order, spaces not needed ----------
 const spaceify = x => String(x || '').replace(/([A-Z]{2,})([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Za-z])(\d)/g, '$1 $2').replace(/(\d)([A-Za-z])/g, '$1 $2').replace(/\s{2,}/g, ' ').trim();
 function parseOrderLines(lines, priceMode) {
-  const L = (lines || []).map((l, i) => ({t: latin(String(l.text || '')).replace(/\s+/g, ''), y: (l.y0 != null ? l.y0 : i * 10), x0: (l.x0 || 0), x1: (l.x1 || 0), i}))
+  const fw = x => String(x || '').replace(/[\uFF10-\uFF19]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  const L = (lines || []).map((l, i) => ({t: latin(fw(l.text)).replace(/\s+/g, ''), y: (l.y0 != null ? l.y0 : i * 10), x0: (l.x0 || 0), x1: (l.x1 || 0), i}))
     .filter(l => l.t.length > 0);
   if (L.length < 6) return null;
   L.sort((a, b) => a.y - b.y);
@@ -1364,26 +1365,31 @@ function parseOrderLines(lines, priceMode) {
   for (let i = 0; i < L.length; i++) if (/EGP/i.test(L[i].t)) priceIdx.push(i);
   if (priceIdx.length < 2) return null;
   const W = Math.max.apply(null, L.map(l => (l.x1 != null ? l.x1 : 0))) || 1;
-  const qtyToks = (lines || []).filter(l => l && /^\d{1,2}$/.test(String(l.text || '').trim()) && (l.x0 || 0) > W * 0.72)
-    .map(l => ({n: parseInt(String(l.text).trim(), 10), y: l.y0 != null ? l.y0 : 0}));
+  const qtyToks = (lines || []).filter(l => l && /^\d{1,2}$/.test(fw(l.text).trim()) && (l.x0 || 0) > W * 0.72)
+    .map(l => ({n: parseInt(fw(l.text).trim(), 10), y: l.y0 != null ? l.y0 : 0}));
   const rows = [];
   let prev = -1;
   for (const pi of priceIdx) {
     const tail = L[pi].t.replace(/^.*?EGP/i, '');
-    const m = tail.match(/(\d[\d.,]*)/);
-    if (!m) { prev = pi; continue; }
-    const D = m[1].replace(/,/g, '');
+    const rawTok = tail.replace(/[^0-9.,OoQDCcSsZzBbIl|()!]/g, '');
+    if (!rawTok) { prev = pi; continue; }
+    // the app prints whole pounds with superscript cents, so a price token is digits ending in 00;
+    // letters and parens inside it are the recognizer standing in for a digit
+    const CONF = {O:'0',o:'0',Q:'0',D:'0',C:'0',c:'0',S:'5',s:'5',Z:'2',z:'2',B:'8',b:'8',I:'1',l:'1','|':'1','!':'1',')':'0','(':'0'};
+    let D = rawTok.replace(/[OoQDCcSsZzBbIl|()!]/g, ch => CONF[ch]).replace(/,/g, '');
     let price = null, qty = null;
-    if (D.includes('.')) {
-      const mm = D.match(/^(\d+\.\d{2})(\d*)$/) || D.match(/^(\d+\.\d{1,2})/);
-      price = parseFloat(mm[1]);
-      if (mm[2]) qty = parseInt(mm[2], 10);
-    } else if (/00$/.test(D) && D.length >= 4) {
-      price = parseInt(D.slice(0, -2), 10);
-    } else if (D.length >= 3) {
-      price = parseInt(D.slice(0, -2), 10) + parseInt(D.slice(-2), 10) / 100;
-    } else {
-      price = parseInt(D, 10);
+    const dm = D.match(/^(\d+\.\d{2})(\d*)$/);
+    if (dm) {
+      price = parseFloat(dm[1]);
+      if (dm[2]) qty = parseInt(dm[2], 10);
+    } else if (D.includes('.')) {
+      D = D.replace(/\./g, '');
+    }
+    if (price == null) {
+      if (/00$/.test(D) && D.length >= 4) price = parseInt(D.slice(0, -2), 10);
+      else if (D.length === 3) price = parseInt(D, 10);            // superscript cents dropped: "144" is 144.00
+      else if (D.length > 3) price = parseInt(D.slice(0, -2), 10) + parseInt(D.slice(-2), 10) / 100;
+      else price = parseInt(D, 10);
     }
     if (!(price > 0 && price < 20000)) { prev = pi; continue; }
     let size = '', sizeIdx = -1;
