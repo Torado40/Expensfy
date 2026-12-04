@@ -1794,7 +1794,7 @@ async function runScanLocal() {
         if (!order1 || order1.rows.length < 2) {
           try {
             prog(i + 1, sc.images.length, 'Reading the Arabic on the receipt');
-            const al = await arabicLines(src, f => { const el = document.getElementById('ocr-p'); if (el) el.textContent = Math.round(f * 100) + '%'; });
+            const al = await arabicLines(sc.images[i], f => { const el = document.getElementById('ocr-p'); if (el) el.textContent = Math.round(f * 100) + '%'; });
             const ar = parseArabicReceipt(al);
             if (ar && ar.rows.length >= 2) { arRec = ar; engine = engine + ' + Arabic'; }
           } catch (e) { arRec = null; }
@@ -2195,4 +2195,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-</html>
+                                  </html>
