@@ -296,8 +296,8 @@ function itemPaid(c, it) { return (+it.openingPaid || 0) + S.data.entries.filter
 const KEYWORDS = {
   fuel: ['karta','fuel','petrol','benzine','benzene','gasoline','diesel','car wash','carwash','wataniya','misr petroleum','emarat misr','total energies','totalenergies','mobil','shell','gas station','oil change','parking','toll','uber fuel'],
   utilities: ['netflix','electricity','electric','water bill','gas bill','natural gas','internet','landline','we home','te data','vodafone','etisalat','orange','e&','shahid','spotify','youtube premium','osn','watch it','icloud','google one','subscription','bill','fawry bill'],
-  home: ['khodar','fakha','vegetable','fruit','milk','yogurt','yougurt','yoghurt','cheese','eggs','rice','sugar','water','bread','chicken','fish','meat','shish','sardine','tuna','spice','detergent','depurdent','persil','tissue','handwash','soap','supermarket','hyper','carrefour','spinneys','kazyon','metro','seoudi','oscar','gourmet','breadfast','rabbit','rabit','talabat mart','instashop','el ezzabi','pharmacy','green tea','frites','cottage','grocery','groceries','cleaning','shampoo'],
-  personal: ['cafe','coffee','starbucks','costa','restaurant','haircut','barber','football','gym','cinema','uber','careem','indrive','gift','birthday','clothes','shoes','corona','pringles','pringels','monster','pepsi','snack','rave','scrunch','rice cake','dubai']
+  home: ['khodar','fakha','vegetable','fruit','milk','yogurt','yougurt','yoghurt','cheese','eggs','rice','sugar','water','bread','chicken','fish','meat','shish','sardine','tuna','spice','detergent','depurdent','persil','tissue','handwash','soap','supermarket','hyper','carrefour','spinneys','kazyon','metro','seoudi','oscar','gourmet','breadfast','rabbit','rabit','talabat mart','instashop','el ezzabi','pharmacy','green tea','frites','cottage','grocery','groceries','cleaning','shampoo','protein','toast','beans','lentils','pasta','oil','flour','tea','nescafe','halva','tahini'],
+  personal: ['cafe','coffee','starbucks','costa','restaurant','haircut','barber','football','gym','cinema','uber','careem','indrive','gift','birthday','clothes','shoes','corona','pringles','pringels','monster','pepsi','snack','rave','scrunch','rice cake','dubai','cola','coca','coca-cola','coke','sprite','fanta','mirinda','schweppes','seven up','7up','juice','red bull','energy drink','soda','soft drink','beverage','chips','chipsy','doritos','lays','chocolate','biscuit','candy','ice cream','nutella','twix','snickers','kitkat','galaxy bar','maltesers']
 };
 // ---------- on-device scanning additions: Arabic words for the same four wallets ----------
 const AR_KEYWORDS = {
@@ -316,6 +316,8 @@ function learnedMap() {   // normalised note → most frequent wallet, from your
   const out = new Map(); for (const [n, m] of counts) { const best = Object.entries(m).sort((a,b) => b[1]-a[1])[0]; const tot = Object.values(m).reduce((s,x)=>s+x,0); out.set(n, {w: best[0], n: best[1], share: best[1]/tot}); }
   return out;
 }
+// a drink or snack word must beat a grocery staple that also appears in its name ("zero sugar" in a cola)
+const KW_ORDER = ['fuel', 'personal', 'utilities', 'home'];
 function classify(text, lm = learnedMap()) {
   const n = norm(text); if (!n) return null;
   const hit = lm.get(n); if (hit) return {w: hit.w, why: `you filed “${text}” under ${WL[hit.w].label} ${hit.n}×`};
@@ -323,7 +325,7 @@ function classify(text, lm = learnedMap()) {
   let best = null, bs = 0;
   for (const [k, v] of lm) { const kt = k.split(' ').filter(t => t.length > 2); if (!kt.length) continue; const inter = kt.filter(t => toks.has(t)).length; const s = 2*inter/(kt.length + toks.size || 1); if (s > bs) { bs = s; best = [k, v]; } }
   if (best && bs >= 0.5) return {w: best[1].w, why: `similar to “${best[0]}” in ${WL[best[1].w].label}`};
-  for (const [w, kws] of Object.entries(KEYWORDS)) for (const kw of kws) if ((' ' + n + ' ').includes(' ' + kw + ' ') || (kw.length > 4 && n.includes(kw))) return {w, why: `“${kw}” usually goes to ${WL[w].label}`};
+  for (const w of KW_ORDER) for (const kw of (KEYWORDS[w] || [])) if ((' ' + n + ' ').includes(' ' + kw + ' ') || (kw.length > 4 && n.includes(kw))) return {w, why: `“${kw}” usually goes to ${WL[w].label}`};
   return null;
 }
 function matchItem(c, wallet, text) {
@@ -2022,4 +2024,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-    </html>
+         </html>
