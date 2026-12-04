@@ -1319,7 +1319,7 @@ function arSpace(text) {
 }
 function arCleanName(t) {
   const full = arSpace(t);
-  let s = full.replace(/\s*\d+\s*(جم|كجم|كيلو|لتر|مل|قطعة|قطع|عدد|ت)\s*$/, '').replace(/\s+وزن\s*$/, '').trim();
+  let s = full.replace(/\s*\d+\s*[\u0600-\u06FF]{0,3}\s*(جم|كجم|كيلو|لتر|مل|قطعة|قطع|عدد|ت)\s*$/, '').replace(/\s+وزن\s*$/, '').trim();
   return s || full;
 }
 function translateName(name) {
@@ -2244,4 +2244,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-         </html>
+                       </html>
