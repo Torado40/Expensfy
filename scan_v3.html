@@ -773,6 +773,17 @@ function ppFromImage(src) {
   });
 }
 
+let PP_ONPROG = null;
+const PP_TOTAL_BYTES = 4700000 + 10900000;
+function ppReport(f) { if (PP_ONPROG) { try { PP_ONPROG(Math.max(0, Math.min(1, f))); } catch (e) {} } }
+async function ppFetchCached(url, key, bytes, base, onProgress) {
+  let buf = null;
+  try { buf = await arGet(key); } catch (e) { buf = null; }
+  if (buf && buf.byteLength) { onProgress((base + bytes) / PP_TOTAL_BYTES); return buf; }
+  buf = await arFetch(url, f => onProgress((base + f * bytes) / PP_TOTAL_BYTES));
+  try { await arPut(key, buf); } catch (e) {}
+  return buf;
+}
 async function loadPaddle() {
   if (ppState.det && ppState.rec) return ppState;
   if (ppP) return ppP;
@@ -782,11 +793,9 @@ async function loadPaddle() {
     ort.env.wasm.wasmPaths = PP_ORT_DIR;
     ort.env.wasm.numThreads = 1;
     const opts = {executionProviders: ['wasm'], graphOptimizationLevel: 'all'};
-    const [detBuf, recBuf, dictText] = await Promise.all([
-      fetch(PP_DET).then(r => { if (!r.ok) throw new Error('det model HTTP ' + r.status); return r.arrayBuffer(); }),
-      fetch(PP_REC).then(r => { if (!r.ok) throw new Error('rec model HTTP ' + r.status); return r.arrayBuffer(); }),
-      fetch(PP_DICT).then(r => { if (!r.ok) throw new Error('dictionary HTTP ' + r.status); return r.text(); })
-    ]);
+    const detBuf = await ppFetchCached(PP_DET, 'pp_det_v1', 4700000, 0, f => ppReport(f));
+    const recBuf = await ppFetchCached(PP_REC, 'pp_rec_v1', 10900000, 4700000, f => ppReport(f));
+    const dictText = await (await fetch(PP_DICT)).text();
     ppState.det = await ort.InferenceSession.create(detBuf, opts);
     ppState.rec = await ort.InferenceSession.create(recBuf, opts);
     ppState.dict = dictText.split('\n').map(s => s.replace(/\r$/, ''));
@@ -1761,7 +1770,7 @@ async function runScanLocal() {
   const sc = S._scan, text = $('#sc-text').value.trim();
   const c = curCycle(), lm = learnedMap(), out = $('#sc-out');
   $('#sheet-f').hidden = true;
-  const prog = (i, n, label) => { out.innerHTML = `<div class="empty"><b>${label} ${i} of ${n}…</b><div id="ocr-p" style="font-size:22px;font-variant-numeric:tabular-nums">0%</div><span class="muted" style="font-size:13px">The reader downloads once (about 12 MB), then stays cached.</span></div><button class="btn block" data-act="scstop">Stop</button>`; };
+  const prog = (i, n, label) => { out.innerHTML = `<div class="empty"><b>${label} ${i} of ${n}…</b><div id="ocr-p" style="font-size:22px;font-variant-numeric:tabular-nums">0%</div><span class="muted" style="font-size:13px">First run downloads the reader once (about 15 MB) with the percentage above; after that it is instant.</span></div><button class="btn block" data-act="scstop">Stop</button>`; };
   try {
     let receipts = [];
     if (sc.images.length) {
@@ -1776,7 +1785,9 @@ async function runScanLocal() {
         let t = '', words = null, lines = null, engine = '';
         try {
           if (!window.TallyPaddle) throw new Error('paddle missing');
+          PP_ONPROG = f => { const el = document.getElementById('ocr-p'); if (el) el.textContent = Math.round(f * 100) + '%'; };
           const pl = await window.TallyPaddle.paddleLines(src, {maxSide: 1600, minConfidence: 0.5});
+          PP_ONPROG = null;
           if (pl && pl.length >= 6) { lines = pl; t = pl.map(l => l.text).join('\n'); engine = 'Paddle'; }
         } catch (e) {}
         if (engine !== 'Paddle') {
@@ -2195,4 +2206,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-                                  </html>
+    </html>
