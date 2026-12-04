@@ -1299,42 +1299,6 @@ function ocrPanel() {
   const shown = t.slice(0, 420);
   return `<details style="margin-top:10px"><summary class="muted" style="font-size:13px;cursor:pointer">What Tally read${t.length > shown.length ? ' (first part)' : ''}</summary><div class="muted" style="font-size:12px;margin-top:6px;line-height:1.5">${esc(shown)}</div></details>`;
 }
-async function runScanLocal() {
-  const sc = S._scan, text = $('#sc-text').value.trim();
-  const c = curCycle(), lm = learnedMap(), out = $('#sc-out');
-  $('#sheet-f').hidden = true;
-  try {
-    let receipts = [];
-    if (sc.images.length) {
-      const T = await loadOcr();
-      const texts = [];
-      for (let i = 0; i < sc.images.length; i++) {
-        if (sc.cancel) throw {code: 'stop'};
-        out.innerHTML = `<div class="empty"><b>Reading image ${i + 1} of ${sc.images.length} on this phone…</b><div id="ocr-p" style="font-size:22px;font-variant-numeric:tabular-nums">0%</div><span class="muted" style="font-size:13px">The reader downloads once (about 12 MB), then stays cached.</span></div><button class="btn block" data-act="scstop">Stop</button>`;
-        const prep = await prepImage(sc.images[i]);
-        const r = await T.recognize(prep || sc.images[i], 'eng+ara', {...OCR_OPTS, tessedit_pageseg_mode: '4', logger: m => { const el = document.getElementById('ocr-p'); if (el && m && m.progress != null) el.textContent = Math.round(m.progress * 100) + '%'; }}, {text: true, blocks: true, tsv: true});
-        const d = (r && r.data) || {};
-        const t = d.text || '';
-        texts.push(t);
-        const rc = receiptFromOcr(t, wordsFromData(d), lm);
-        if (rc) receipts.push(rc);
-      }
-      S._ocrText = texts.join('\n\n');
-    } else {
-      S._ocrText = text;
-      receipts = receiptsFromText(text, lm);
-    }
-    if (!receipts.length) { out.innerHTML = `<div class="banner warn" style="margin-top:12px">Couldn’t find an amount in that. Try a sharper, straight-on photo, or add the expense by hand.</div>`; $('#sheet-f').hidden = false; return; }
-    buildProposals({receipts}, c, lm, 'On-device reading');
-  } catch (e) {
-    $('#sheet-f').hidden = false;
-    if (e && e.code === 'stop') { out.innerHTML = ''; return; }
-    const msg = (e && (e.message === 'cdn' || e.message === 'missing'))
-      ? 'Couldn’t load the on-phone reader. It needs internet the first time — check your connection and try again.'
-      : 'Couldn’t read that image. Try a sharper, straight-on photo.';
-    out.innerHTML = `<div class="banner warn" style="margin-top:12px">${esc(msg)}</div>`;
-  }
-}
 async function runScan() {
   const sc = S._scan, text = $('#sc-text').value.trim();
   if (!sc.images.length && !text) { toast('Add a photo or paste some text first.'); return; }
@@ -1585,4 +1549,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-</html>
+  </html>
