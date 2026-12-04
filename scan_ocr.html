@@ -1313,14 +1313,15 @@ function mergeOrderRows(a, b, c) {
       if ((r.qty || 1) > (best.qty || 1)) best.qty = r.qty;
     } else out.push({...r});
   }
-  if (c && c.rows && c.rows.length) {
+  const voters = [].concat((c && c.rows) || [], other);
+  if (voters.length) {
     for (const r of out) {
       const votes = r.price ? [r.price] : [];
-      for (const e of c.rows) { if (e.price && sim(r.name, e.name) >= 0.5) votes.push(e.price); }
+      for (const e of voters) { if (e.price && sim(r.name, e.name) >= 0.5) votes.push(e.price); }
       if (votes.length > 1) {
         const cnt = {}; for (const v of votes) cnt[v] = (cnt[v] || 0) + 1;
         let bv = votes[0], bc = 0; for (const k in cnt) if (cnt[k] > bc) { bc = cnt[k]; bv = Number(k); }
-        if (bc >= 2) r.price = bv;
+        if (bc >= 2 && bc > (cnt[votes[0]] || 0)) r.price = bv;
       }
     }
   }
@@ -1605,4 +1606,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-          </html>
+    </html>
