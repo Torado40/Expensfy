@@ -1225,7 +1225,14 @@ async function runScanLocal() {
             if (d2.text) t = t + '\n' + d2.text;
             order2 = parseOrderScreen(wordsFromData(d2), S.data.orderPriceMode || 'line');
           } catch (e) {}
-          const merged = mergeOrderRows(order1, order2);
+          let order3 = null;
+          try {
+            const p3 = await prepImage(sc.images[i], 2800);
+            const r3 = await T.recognize(p3 ? p3.url : sc.images[i], 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '6', logger: () => {}}, {text: true, blocks: true, tsv: true});
+            const d3 = (r3 && r3.data) || {};
+            order3 = parseOrderScreen(wordsFromData(d3), S.data.orderPriceMode || 'line');
+          } catch (e) {}
+          const merged = mergeOrderRows(order1, order2, order3);
           rc = {kind: 'order', merchant: 'Grocery order', date: todayKey(), total: merged.total,
             lines: merged.items.map(it => ({name: it.name, amount: it.amount, qty: it.qty, unit: it.price, wallet: null, itemId: null})),
             orderMode: merged.mode, rowsFound: merged.rows.length};
@@ -1261,7 +1268,7 @@ async function runScanLocal() {
     out.innerHTML = `<div class="banner warn" style="margin-top:12px">${esc(msg)}</div>`;
   }
 }
-function mergeOrderRows(a, b) {
+function mergeOrderRows(a, b, c) {
   const A = (a && a.rows) || [], B = (b && b.rows) || [];
   const base = B.length >= A.length ? B : A;
   const other = B.length >= A.length ? A : B;
@@ -1281,6 +1288,17 @@ function mergeOrderRows(a, b) {
       if (!best.price && r.price) best.price = r.price;
       if ((r.qty || 1) > (best.qty || 1)) best.qty = r.qty;
     } else out.push({...r});
+  }
+  if (c && c.rows && c.rows.length) {
+    for (const r of out) {
+      const votes = r.price ? [r.price] : [];
+      for (const e of c.rows) { if (e.price && sim(r.name, e.name) >= 0.5) votes.push(e.price); }
+      if (votes.length > 1) {
+        const cnt = {}; for (const v of votes) cnt[v] = (cnt[v] || 0) + 1;
+        let bv = votes[0], bc = 0; for (const k in cnt) if (cnt[k] > bc) { bc = cnt[k]; bv = Number(k); }
+        if (bc >= 2) r.price = bv;
+      }
+    }
   }
   const mode = (a && a.mode) || 'line';
   const items = out.filter(r => r.price > 0).map(r => ({name: r.name + (r.size ? ' · ' + r.size : ''), price: r.price, qty: r.qty || 1,
@@ -1563,4 +1581,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-    </html>
+            </html>
