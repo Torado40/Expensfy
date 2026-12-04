@@ -303,7 +303,7 @@ const KEYWORDS = {
 const AR_KEYWORDS = {
   fuel: ['بنزين','وقود','سولار','ديزل','محطة','كارتة','كارته','غسيل سيارة','زيوت','توتال','موبيل','شل','وطنية'],
   utilities: ['فاتورة الكهرباء','فاتورة الغاز','فاتورة المياه','فاتورة الانترنت','فاتورة الإنترنت','فاتورة الموبايل','كهرباء','غاز','انترنت','إنترنت','اشتراك','نتفليكس','نتفلكس','فودافون','اتصالات','اورنج','أورنج','شاهد','سبوتيفاي'],
-  home: ['سوبر ماركت','بقالة','بقاله','خضار','فاكهة','فاكهه','لحوم','فراخ','سمك','جبن','جبنة','لبن','بيض','عيش','خبز','مياه','منظفات','صابون','مناديل','صيدلية','هايبر','كارفور','سعودي','سبينس','خير زمان','العزبي','جورميه','طلبات','ريف','تنور'],
+  home: ['سوبر ماركت','بقالة','بقاله','خضار','فاكهة','فاكهه','لحوم','فراخ','سمك','جبن','جبنة','لبن','بيض','عيش','خبز','مياه','منظفات','صابون','مناديل','صيدلية','هايبر','كارفور','سعودي','سبينس','خير زمان','العزبي','جورميه','طلبات','ريف','تنور','فيليه','رنجة','جمبرى','كبدة','لحمة','زبدة','مفروم','بانيه','سجق','كفتة','برجر','حلاوة','طحينة','عسل','مربى','حليب','زبادى','زبادي','قشطة','كريمة','توست','مكرونة','عدس','فول','لوبيا','حمص','تمر','زيتون','مخلل','تونة','سردين','خيار','طماطم','بصل','ثوم','جزر','ليمون','تفاح','موز','عنب','فراولة','مانجا','بطيخ','كنتالوب','كتالوب','بروتين','سناكس','بسكوت','بسكويت','شيبسى','شيبسي'],
   personal: ['كافيه','قهوة','قهوه','مطعم','سينما','حلاق','جيم','هدية','هديه','ملابس','سناكس','بيبسي','مشروبات','اوبر','أوبر','كريم','تاكسي','امازون','أمازون','نون','جوميا']
 };
 for (const w of Object.keys(AR_KEYWORDS)) KEYWORDS[w] = (KEYWORDS[w] || []).concat(AR_KEYWORDS[w]);
@@ -325,7 +325,7 @@ function classify(text, lm = learnedMap()) {
   let best = null, bs = 0;
   for (const [k, v] of lm) { const kt = k.split(' ').filter(t => t.length > 2); if (!kt.length) continue; const inter = kt.filter(t => toks.has(t)).length; const s = 2*inter/(kt.length + toks.size || 1); if (s > bs) { bs = s; best = [k, v]; } }
   if (best && bs >= 0.5) return {w: best[1].w, why: `similar to “${best[0]}” in ${WL[best[1].w].label}`};
-  for (const w of KW_ORDER) for (const kw of (KEYWORDS[w] || [])) if ((' ' + n + ' ').includes(' ' + kw + ' ') || (kw.length > 4 && n.includes(kw))) return {w, why: `“${kw}” usually goes to ${WL[w].label}`};
+  for (const w of KW_ORDER) for (const kw of (KEYWORDS[w] || [])) if ((' ' + n + ' ').includes(' ' + kw + ' ') || (kw.length > 4 && n.includes(kw)) || (/[\u0600-\u06FF]/.test(kw) && kw.length >= 3 && n.includes(kw))) return {w, why: `“${kw}” usually goes to ${WL[w].label}`};
   return null;
 }
 function matchItem(c, wallet, text) {
@@ -1296,6 +1296,27 @@ const AR_DICT = {
   'كيلو':'kg','كجم':'kg','جرام':'g','جم':'g','لتر':'L','مل':'ml','علبة':'pack','عبوة':'pack','كرتونة':'carton','باكو':'pack','شكارة':'bag','برطمان':'jar','زجاجة':'bottle','كيس':'bag','عدد':'pcs','قطعة':'piece','قطع':'pcs'
 };
 const AR_KEYS = Object.keys(AR_DICT).sort((a, b) => b.length - a.length);
+const AR_VOCAB = (() => {
+  const set = new Set();
+  const add = w => { const t = String(w || '').trim(); if (t.length >= 2) set.add(t); };
+  Object.keys(AR_DICT || {}).forEach(add);
+  Object.values(AR_KEYWORDS).forEach(list => (list || []).forEach(add));
+  ['جم','كجم','كيلو','وزن','نصف','كبير','صغير','طبيعى','طبيعي','خفيف','مجهز','فريش','طازج','دومتى','دومتي','فيليه','رنجة','سمك','لحمة','مفروم','صدور','اوراك','أوراك','بانيه','سجق','برجر','كفتة','حلاوة','طحينة','عسل','مربى','شاى','قهوة','سكر','ملح','فلفل','كمون','كسبرة','شطة','مايونيز','كاتشب','مستردة','خميرة','فانيليا','كاكاو','نسكويك','حليب','جبنة','زبادى','زبادي','قشطة','كريمة','بيض','عيش','خبز','توست','مكرونة','ارز','أرز','عدس','فول','لوبيا','حمص','ترمس','بطاطس','طماطم','خيار','بصل','ثوم','جزر','ليمون','برتقان','تفاح','موز','عنب','فراولة','مانجا','بطيخ','كنتالوب','كتالوب','تمر','زيتون','مخلل','تونة','سردين','اكستر','إكستر','اولكر','أولكر','بسكوت','بسكويت','فينجر','بروتين','سناكس','دومتي'].forEach(add);
+  return [...set].sort((a, b) => b.length - a.length);
+})();
+function arSpace(text) {
+  const s = String(text || '').replace(/\s+/g, '');
+  if (!/[\u0600-\u06FF]/.test(s)) return String(text || '');
+  const out = []; let buf = '', i = 0;
+  while (i < s.length) {
+    let hit = '';
+    for (const w of AR_VOCAB) { if (w.length <= s.length - i && s.startsWith(w, i)) { hit = w; break; } }
+    if (hit) { if (buf) { out.push(buf); buf = ''; } out.push(hit); i += hit.length; }
+    else { buf += s[i]; i++; }
+  }
+  if (buf) out.push(buf);
+  return out.join(' ').replace(/([\u0600-\u06FF])(\d)/g, '$1 $2').replace(/(\d)([\u0600-\u06FF])/g, '$1 $2').trim();
+}
 function translateName(name) {
   const raw = clean(name);
   if (!/[\u0600-\u06FF]/.test(raw)) return {en: '', ar: '', shown: raw};
@@ -1815,7 +1836,7 @@ async function runScanLocal() {
         let rc = null;
         if (arRec) {
           rc = {kind: 'receipt', merchant: 'Receipt', date: todayKey(), total: arRec.net,
-            lines: arRec.rows.map(r => ({name: r.name, amount: r.total, qty: r.qty, unit: r.unit, wallet: null, itemId: null, unsure: !r.ok})),
+            lines: arRec.rows.map(r => ({name: arSpace(r.name), amount: r.total, qty: r.qty, unit: r.unit, wallet: null, itemId: null, unsure: !r.ok})),
             arCheck: arRec};
         } else if (order1 && order1.rows.length >= 2) {
           // second pass at a bigger scale: some prices drop out at any single scale
@@ -2218,4 +2239,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-    </html>
+         </html>
