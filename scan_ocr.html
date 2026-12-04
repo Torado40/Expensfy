@@ -993,7 +993,18 @@ function parseOrderScreen(words, priceMode) {
         for (const w of nb.w) { if (Math.abs(w.x0 - ex) < 90 || Math.abs(w.x1 - ex) < 90) { const v = priceOf(w.t); if (v != null && v > 0) { price = v; break; } } }
       }
     }
-    if (price == null) continue;
+    let pbox = null;
+    {
+      const egpW = pb.w.find(w => /\bEGP\b/i.test(w.t));
+      const y0 = Math.min.apply(null, pb.w.map(w => w.y0)) - 4;
+      const y1 = Math.max.apply(null, pb.w.map(w => w.y1)) + 4;
+      if (egpW) {
+        const afterW = pb.w.filter(w => w.x0 > egpW.x1 - 6 && /[0-9°º.,]/.test(w.t));
+        if (afterW.length) pbox = {x0: Math.min.apply(null, afterW.map(w => w.x0)) - 8, x1: Math.max.apply(null, afterW.map(w => w.x1)) + 8, y0, y1};
+        else pbox = {x0: egpW.x1 + 2, x1: egpW.x1 + 220, y0, y1};
+      }
+    }
+    if (price == null && !pbox) continue;
     let name = [], size = null, qty = null;
     for (const b of seg) {
       const q = b.w.filter(w => /^\d{1,2}$/.test(w.t) && w.x0 > W * 0.75);
@@ -1011,7 +1022,7 @@ function parseOrderScreen(words, priceMode) {
     const nm = clean(name.join(' ').replace(/\s{2,}/g, ' '));
     if (!nm || nm.length < 3) continue;
     if (!/[A-Za-z]{3}/.test(nm)) continue;
-    rows.push({name: nm, size: size || '', price: Math.round(price * 100) / 100, qty: qty || 1});
+    rows.push({name: nm, size: size || '', price: price == null ? 0 : Math.round(price * 100) / 100, qty: qty || 1, box: pbox});
   }
   if (!rows.length) return null;
   const mode = priceMode || 'line';
@@ -1214,6 +1225,16 @@ async function runScanLocal() {
         let t = d1.text || '';
         let words = wordsFromData(d1);
         const order1 = parseOrderScreen(words, S.data.orderPriceMode || 'line');
+        if (order1 && order1.rows && order1.rows.length) {
+          for (const r of order1.rows) {
+            if (!r.box) continue;
+            try {
+              const got = (await cropDigits(T, p1 ? p1.url : sc.images[i], r.box, 8)).replace(/[^0-9.]/g, '');
+              const v = parseFloat(got);
+              if (isFinite(v) && v > 0 && v < 20000) { r.price = Math.round(v * 100) / 100; r.crop = true; }
+            } catch (e) {}
+          }
+        }
         let rc = null;
         if (order1 && order1.rows.length >= 2) {
           // second pass at a bigger scale: some prices drop out at any single scale
@@ -1268,6 +1289,18 @@ async function runScanLocal() {
     out.innerHTML = `<div class="banner warn" style="margin-top:12px">${esc(msg)}</div>`;
   }
 }
+async function cropDigits(T, srcUrl, box, scale) {
+  const im = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = srcUrl; });
+  const bw = Math.max(6, box.x1 - box.x0), bh = Math.max(6, box.y1 - box.y0);
+  const c = document.createElement('canvas');
+  c.width = Math.round(bw * scale); c.height = Math.round(bh * scale);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(im, box.x0, box.y0, bw, bh, 0, 0, c.width, c.height);
+  const r = await T.recognize(c, 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '7', tessedit_char_whitelist: '0123456789.'}, {text: true});
+  return ((r && r.data && r.data.text) || '').trim();
+}
 function mergeOrderRows(a, b, c) {
   const A = (a && a.rows) || [], B = (b && b.rows) || [];
   const base = B.length >= A.length ? B : A;
@@ -1285,7 +1318,8 @@ function mergeOrderRows(a, b, c) {
     let best = null, bestS = 0;
     for (const o of out) { const sc = sim(r.name, o.name); if (sc > bestS) { bestS = sc; best = o; } }
     if (best && bestS >= 0.5) {
-      if (!best.price && r.price) best.price = r.price;
+      if (r.crop && r.price) best.price = r.price;
+      else if (!best.price && r.price) best.price = r.price;
       if ((r.qty || 1) > (best.qty || 1)) best.qty = r.qty;
     } else out.push({...r});
   }
@@ -1581,4 +1615,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-            </html>
+      </html>
