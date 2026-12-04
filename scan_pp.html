@@ -860,7 +860,23 @@ async function paddleWords(src, opts) {
   return words;
 }
 
-window.TallyPaddle = {loadPaddle, paddleWords, ppDetect, ppBoxes, ppReadBox, engine: () => PP_ENGINE};
+async function paddleLines(src, opts) {
+  const o = opts || {};
+  const d = await ppDetect(src, o.maxSide);
+  const boxes = ppBoxes(d, o);
+  boxes.sort((a, b) => (a.y0 - b.y0) || (a.x0 - b.x0));
+  const out = [];
+  for (const b of boxes) {
+    let r;
+    try { r = await ppReadBox(src, b, o.maxWidth); } catch (e) { continue; }
+    if (!r.text) continue;
+    if (o.minConfidence != null && r.confidence < o.minConfidence) continue;
+    out.push({text: r.text, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, confidence: Math.round(r.confidence * 100)});
+  }
+  return out;
+}
+
+window.TallyPaddle = {loadPaddle, paddleWords, paddleLines, ppDetect, ppBoxes, ppReadBox, engine: () => PP_ENGINE};
 
 // ---------- end engine two ----------
 const OCR_BASE = './tess';
@@ -1245,6 +1261,62 @@ function parseOrderScreen(words, priceMode) {
   return {rows, items, total, mode, isOrder: true};
 }
 
+// ---------- order screen from line-level boxes (Paddle): fixed field order, spaces not needed ----------
+const spaceify = x => String(x || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Za-z])(\d)/g, '$1 $2').replace(/(\d)([A-Za-z])/g, '$1 $2').replace(/\s{2,}/g, ' ').trim();
+function parseOrderLines(lines, priceMode) {
+  const L = (lines || []).map((l, i) => ({t: latin(String(l.text || '')).replace(/\s+/g, ''), y: (l.y0 != null ? l.y0 : i * 10), i}))
+    .filter(l => l.t.length > 0);
+  if (L.length < 6) return null;
+  L.sort((a, b) => a.y - b.y);
+  const priceIdx = [];
+  for (let i = 0; i < L.length; i++) if (/EGP/i.test(L[i].t)) priceIdx.push(i);
+  if (priceIdx.length < 2) return null;
+  const rows = [];
+  let prev = -1;
+  for (const pi of priceIdx) {
+    const tail = L[pi].t.replace(/^.*?EGP/i, '');
+    const m = tail.match(/(\d[\d.,]*)/);
+    if (!m) { prev = pi; continue; }
+    const D = m[1].replace(/,/g, '');
+    let price = null, qty = null;
+    if (/\.\d{2}/.test(D)) {
+      const mm = D.match(/^(\d+\.\d{2})(\d*)$/) || D.match(/^(\d+\.\d{2})/);
+      price = parseFloat(mm[1]);
+      if (mm[2]) qty = parseInt(mm[2], 10);
+    } else {
+      const mm = D.match(/^(\d+)00(\d)$/);
+      if (mm) { price = parseInt(mm[1], 10); qty = parseInt(mm[2], 10); }
+      else if (D.length >= 3) price = parseInt(D.slice(0, -2), 10) + parseInt(D.slice(-2), 10) / 100;
+      else price = parseInt(D, 10);
+    }
+    if (!(price > 0 && price < 20000)) { prev = pi; continue; }
+    let size = '', sizeIdx = -1;
+    for (let k = pi - 1; k > prev; k--) {
+      if (/\d+(pcs|pc|pack|packs|kg|gm|g|ml|l|litre|litres|liter|liters|ct)\b/i.test(L[k].t)) { size = spaceify(L[k].t); sizeIdx = k; break; }
+    }
+    const from = prev + 1, to = sizeIdx >= 0 ? sizeIdx : pi;
+    const nameParts = [];
+    for (let k = from; k < to; k++) {
+      const t2 = L[k].t;
+      if (/EGP/i.test(t2)) continue;
+      if (/^[0-9:.%\-+]+$/.test(t2)) continue;
+      if (/orderdetails|orderdetail|delivered|itemtotal|subtotal|^total$|^paid$|^fees?$|^delivery$/i.test(t2)) continue;
+      if (!/[A-Za-z]{3}/.test(t2)) continue;
+      nameParts.push(t2);
+    }
+    const nm = spaceify(nameParts.join(' '));
+    if (!nm || nm.length < 3) { prev = pi; continue; }
+    rows.push({name: nm, size: size, price: Math.round(price * 100) / 100, qty: qty || 1});
+    prev = pi;
+  }
+  if (!rows.length) return null;
+  const mode = priceMode || 'line';
+  const items = rows.map(r => ({name: r.name + (r.size ? ' · ' + r.size : ''), price: r.price, qty: r.qty,
+    amount: Math.round((mode === 'unit' ? r.price * r.qty : r.price) * 100) / 100}));
+  const total = Math.round(items.reduce((s2, i2) => s2 + i2.amount, 0) * 100) / 100;
+  return {rows, items, total, mode, isOrder: true};
+}
+
 // ---------- routing gaps: shops that were missing from the built-in keyword list ----------
 for (const kw of ['amazon', 'amazon marketpl', 'amazon marketplace', 'amazon.eg', 'noon', 'jumia']) {
   if (!(KEYWORDS.personal || []).includes(kw)) (KEYWORDS.personal = KEYWORDS.personal || []).push(kw);
@@ -1430,13 +1502,13 @@ async function runScanLocal() {
         prog(i + 1, sc.images.length, 'Reading image');
         const p1 = await prepImage(sc.images[i]);
         const src = p1 ? p1.url : sc.images[i];
-        let t = '', words = null, engine = '';
+        let t = '', words = null, lines = null, engine = '';
         try {
           if (!window.TallyPaddle) throw new Error('paddle missing');
-          const pw = await window.TallyPaddle.paddleWords(src, {maxSide: 1600, minConfidence: 0.5});
-          if (pw && pw.length >= 6) { words = pw; t = pw.map(w => w.text).join(' '); engine = 'Paddle'; }
+          const pl = await window.TallyPaddle.paddleLines(src, {maxSide: 1600, minConfidence: 0.5});
+          if (pl && pl.length >= 6) { lines = pl; t = pl.map(l => l.text).join('\n'); engine = 'Paddle'; }
         } catch (e) {}
-        if (!words) {
+        if (engine !== 'Paddle') {
           if (!T) throw new Error('no reader available');
           const r1 = await T.recognize(src, 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '6', logger: m => { const el = document.getElementById('ocr-p'); if (el && m && m.progress != null) el.textContent = Math.round(m.progress * 100) + '%'; }}, {text: true, blocks: true, tsv: true});
           const d1 = (r1 && r1.data) || {};
@@ -1445,7 +1517,7 @@ async function runScanLocal() {
           engine = 'Tesseract';
         }
         S._ocrEngine = engine;
-        const order1 = parseOrderScreen(words, S.data.orderPriceMode || 'line');
+        const order1 = (engine === 'Paddle') ? parseOrderLines(lines, S.data.orderPriceMode || 'line') : parseOrderScreen(words, S.data.orderPriceMode || 'line');
         let rc = null;
         if (order1 && order1.rows.length >= 2) {
           // second pass at a bigger scale: some prices drop out at any single scale
@@ -1827,4 +1899,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-    </html>
+  </html>
