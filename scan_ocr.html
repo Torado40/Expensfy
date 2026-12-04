@@ -1231,7 +1231,9 @@ async function runScanLocal() {
             try {
               const got = (await cropDigits(T, p1 ? p1.url : sc.images[i], r.box, 8)).replace(/[^0-9.]/g, '');
               const v = parseFloat(got);
-              if (isFinite(v) && v > 0 && v < 20000) { r.price = Math.round(v * 100) / 100; r.crop = true; }
+              const okRange = isFinite(v) && v > 0 && v < 20000;
+              const near = okRange && (!r.price || Math.abs(v - r.price) / Math.max(r.price, 1) <= 0.25);
+              if (near) { r.price = Math.round(v * 100) / 100; r.crop = true; }
             } catch (e) {}
           }
         }
@@ -1615,4 +1617,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-      </html>
+                </html>
