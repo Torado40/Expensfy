@@ -1299,10 +1299,12 @@ const AR_KEYS = Object.keys(AR_DICT).sort((a, b) => b.length - a.length);
 function translateName(name) {
   const raw = clean(name);
   if (!/[\u0600-\u06FF]/.test(raw)) return {en: '', ar: '', shown: raw};
-  let en = raw;
-  for (const k of AR_KEYS) { if (en.indexOf(k) >= 0) en = en.split(k).join(' ' + AR_DICT[k] + ' '); }
-  en = en.replace(/\s{2,}/g, ' ').trim();
-  return {en, ar: raw, shown: en && en !== raw ? en + ' (' + raw + ')' : raw};
+  const arN = (raw.match(/[\u0600-\u06FF]/g) || []).length;
+  const latinN = (raw.match(/[A-Za-z]/g) || []).length;
+  const en = arGloss(raw);
+  // one name only: the Arabic as read; the English gloss is the fallback when there is barely any Arabic
+  const usable = arN >= 2 && arN >= latinN;
+  return {en, ar: raw, shown: usable ? raw : (en || raw)};
 }
 const title = s => String(s || '').charAt(0).toUpperCase() + String(s || '').slice(1);
 
@@ -1813,7 +1815,7 @@ async function runScanLocal() {
         let rc = null;
         if (arRec) {
           rc = {kind: 'receipt', merchant: 'Receipt', date: todayKey(), total: arRec.net,
-            lines: arRec.rows.map(r => { const g = arGloss(r.name); return {name: r.name + (g ? ' \u00b7 ' + g : '') + (r.ok ? '' : ' \u00b7 check this line'), amount: r.total, qty: r.qty, unit: r.unit, wallet: null, itemId: null, unsure: !r.ok}; }),
+            lines: arRec.rows.map(r => ({name: r.name, amount: r.total, qty: r.qty, unit: r.unit, wallet: null, itemId: null, unsure: !r.ok})),
             arCheck: arRec};
         } else if (order1 && order1.rows.length >= 2) {
           // second pass at a bigger scale: some prices drop out at any single scale
@@ -1986,6 +1988,7 @@ Reply with only JSON: {"receipts":[{"merchant":"","date":"YYYY-MM-DD or null","t
 }
 function buildProposals(res, c, lm, src) {
   const t = todayKey(), props = [];
+  S._disc = null;
   for (const rc of (res?.receipts || [])) {
     const date = rc.date && /^\d{4}-\d{2}-\d{2}$/.test(rc.date) && rc.date <= t ? rc.date : t;
     const lines = (rc.lines || []).filter(l => l && (l.name || rc.merchant) && +l.amount);
@@ -1995,7 +1998,8 @@ function buildProposals(res, c, lm, src) {
       const name = String(l.name || rc.merchant).trim(), amt = Math.round(+l.amount * 100) / 100; sum += amt;
       const mine = classify(name, lm), ai = wk(l.wallet);
       const w = mine?.w || ai || classify(rc.merchant, lm)?.w || S.lastWallet;
-      const why = mine ? mine.why : ai ? (src || 'Claude') + ' suggested ' + WL[ai].label : 'no match — check the wallet';
+      let why = mine ? mine.why : ai ? (src || 'On-device reading') + ' suggested ' + WL[ai].label : 'no match — check the wallet';
+      if (l.unsure) why += ' · check this line';
       let itemId = (c.items || []).some(i => i.id === l.itemId) ? l.itemId : null;
       const it = itemId ? itemById(itemId) : matchItem(c, w, name); if (it) itemId = it.id;
       const tr = translateName(latin(name));
@@ -2003,8 +2007,16 @@ function buildProposals(res, c, lm, src) {
     }
     const rest = Math.round(((+rc.total || 0) - sum) * 100) / 100;
     if (lines.length > 1 && Math.abs(rest) >= 1) {   // tax, service, delivery, discounts
-      const main = Object.entries(props.slice(-lines.length).reduce((m,p) => (m[p.wallet] = (m[p.wallet]||0) + p.amount, m), {})).sort((a,b)=>b[1]-a[1])[0]?.[0] || S.lastWallet;
-      props.push({id: uid(), name: (rest < 0 ? 'Discount' : 'Fees / tax') + (rc.merchant ? ' · ' + rc.merchant : ''), merchant: rc.merchant || '', amount: rest, qty: 1, wallet: main, itemId: null, date, why: 'difference between the lines and the receipt total', on: true});
+      if (rest < 0) {
+        // a discount is folded into the largest line, never listed as an expense of its own
+        const grp = props.slice(-lines.length);
+        const big = grp.slice().sort((a, b) => b.amount - a.amount)[0];
+        if (big) big.amount = Math.round((big.amount + rest) * 100) / 100;
+        S._disc = {amount: Math.abs(rest), merchant: rc.merchant || ''};
+      } else {
+        const main = Object.entries(props.slice(-lines.length).reduce((m,p) => (m[p.wallet] = (m[p.wallet]||0) + p.amount, m), {})).sort((a,b)=>b[1]-a[1])[0]?.[0] || S.lastWallet;
+        props.push({id: uid(), name: 'Fees / tax' + (rc.merchant ? ' · ' + rc.merchant : ''), merchant: rc.merchant || '', amount: rest, qty: 1, wallet: main, itemId: null, date, why: 'difference between the lines and the receipt total', on: true});
+      }
     }
   }
   // flag likely duplicates of things already logged
@@ -2025,7 +2037,7 @@ function renderProposals() {
         <div class="top1"><input type="checkbox" data-pon="${p.id}" ${p.on ? 'checked' : ''} aria-label="Include ${esc(p.name)}"><div class="nm">${esc(p.shown || p.name)}${p.qty > 1 ? ` <span class="muted" style="font-size:12px">×${p.qty}</span>` : ''} ${p.dup ? '<span class="tag dup">already logged?</span>' : ''}<div class="why">${esc(p.merchant && p.merchant !== p.name ? p.merchant + ' · ' : '')}${fmtDay(p.date)} · ${esc(p.why)}</div></div><input class="amt num" inputmode="decimal" data-pamt="${p.id}" value="${p.amount}" aria-label="Amount"></div>
         <div class="mini">${WALLETS.map(x => `<button class="${p.wallet===x.k?'on':''}" style="--wc:${x.color}" data-act="pwallet" data-v="${p.id}|${x.k}"><span class="dot"></span>${x.label}</button>`).join('')}</div>
         ${pl.length ? `<select class="inp" data-pitem="${p.id}" style="padding:7px 10px;font-size:14px" aria-label="Planned item"><option value="">Other ${w.label}</option>${pl.map(i => `<option value="${i.id}" ${p.itemId===i.id?'selected':''}>${esc(i.name)}</option>`).join('')}</select>` : ''}
-      </div>`; }).join('')}`;
+      </div>`; }).join('')}${S._disc ? `<div class="muted" style="font-size:13px;margin:10px 2px 0">خصم ${money(S._disc.amount)}− <span style="opacity:.75">· already taken off the line above</span></div>` : ''}`;
   $('#sheet-f').innerHTML = `<button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="pconfirm">Confirm ${on.length} · ${money(on.reduce((s,p)=>s+p.amount,0))}</button>`;
 }
 function confirmProposals() {
