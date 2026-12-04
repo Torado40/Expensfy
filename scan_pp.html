@@ -1262,15 +1262,18 @@ function parseOrderScreen(words, priceMode) {
 }
 
 // ---------- order screen from line-level boxes (Paddle): fixed field order, spaces not needed ----------
-const spaceify = x => String(x || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Za-z])(\d)/g, '$1 $2').replace(/(\d)([A-Za-z])/g, '$1 $2').replace(/\s{2,}/g, ' ').trim();
+const spaceify = x => String(x || '').replace(/([A-Z]{2,})([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Za-z])(\d)/g, '$1 $2').replace(/(\d)([A-Za-z])/g, '$1 $2').replace(/\s{2,}/g, ' ').trim();
 function parseOrderLines(lines, priceMode) {
-  const L = (lines || []).map((l, i) => ({t: latin(String(l.text || '')).replace(/\s+/g, ''), y: (l.y0 != null ? l.y0 : i * 10), i}))
+  const L = (lines || []).map((l, i) => ({t: latin(String(l.text || '')).replace(/\s+/g, ''), y: (l.y0 != null ? l.y0 : i * 10), x0: (l.x0 || 0), x1: (l.x1 || 0), i}))
     .filter(l => l.t.length > 0);
   if (L.length < 6) return null;
   L.sort((a, b) => a.y - b.y);
   const priceIdx = [];
   for (let i = 0; i < L.length; i++) if (/EGP/i.test(L[i].t)) priceIdx.push(i);
   if (priceIdx.length < 2) return null;
+  const W = Math.max.apply(null, L.map(l => (l.x1 != null ? l.x1 : 0))) || 1;
+  const qtyToks = (lines || []).filter(l => l && /^\d{1,2}$/.test(String(l.text || '').trim()) && (l.x0 || 0) > W * 0.72)
+    .map(l => ({n: parseInt(String(l.text).trim(), 10), y: l.y0 != null ? l.y0 : 0}));
   const rows = [];
   let prev = -1;
   for (const pi of priceIdx) {
@@ -1279,15 +1282,16 @@ function parseOrderLines(lines, priceMode) {
     if (!m) { prev = pi; continue; }
     const D = m[1].replace(/,/g, '');
     let price = null, qty = null;
-    if (/\.\d{2}/.test(D)) {
-      const mm = D.match(/^(\d+\.\d{2})(\d*)$/) || D.match(/^(\d+\.\d{2})/);
+    if (D.includes('.')) {
+      const mm = D.match(/^(\d+\.\d{2})(\d*)$/) || D.match(/^(\d+\.\d{1,2})/);
       price = parseFloat(mm[1]);
       if (mm[2]) qty = parseInt(mm[2], 10);
+    } else if (/00$/.test(D) && D.length >= 4) {
+      price = parseInt(D.slice(0, -2), 10);
+    } else if (D.length >= 3) {
+      price = parseInt(D.slice(0, -2), 10) + parseInt(D.slice(-2), 10) / 100;
     } else {
-      const mm = D.match(/^(\d+)00(\d)$/);
-      if (mm) { price = parseInt(mm[1], 10); qty = parseInt(mm[2], 10); }
-      else if (D.length >= 3) price = parseInt(D.slice(0, -2), 10) + parseInt(D.slice(-2), 10) / 100;
-      else price = parseInt(D, 10);
+      price = parseInt(D, 10);
     }
     if (!(price > 0 && price < 20000)) { prev = pi; continue; }
     let size = '', sizeIdx = -1;
@@ -1306,6 +1310,14 @@ function parseOrderLines(lines, priceMode) {
     }
     const nm = spaceify(nameParts.join(' '));
     if (!nm || nm.length < 3) { prev = pi; continue; }
+    if (qty == null) {
+      let bestQ = null, bestD = 1e9;
+      for (const q of qtyToks) {
+        const d2 = L[pi].y - q.y;
+        if (d2 >= -10 && d2 < 80 && d2 < bestD) { bestD = d2; bestQ = q.n; }
+      }
+      if (bestQ) qty = bestQ;
+    }
     rows.push({name: nm, size: size, price: Math.round(price * 100) / 100, qty: qty || 1});
     prev = pi;
   }
@@ -1483,7 +1495,7 @@ function receiptsFromText(text, lm) {
 function ocrPanel() {
   if (!S._ocrText) return '';
   const t = latin(String(S._ocrText)).replace(/\s+/g, ' ').trim();
-  const shown = t.slice(0, 420);
+  const shown = t.slice(0, 1400);
   return `<details style="margin-top:10px"><summary class="muted" style="font-size:13px;cursor:pointer">What Tally read${t.length > shown.length ? ' (first part)' : ''}</summary><div class="muted" style="font-size:12px;margin-top:6px;line-height:1.5">${esc(shown)}</div></details>`;
 }
 async function runScanLocal() {
@@ -1899,4 +1911,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-  </html>
+                                              </html>
