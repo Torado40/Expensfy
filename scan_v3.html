@@ -165,6 +165,8 @@ table.t.compact{font-size:12px}table.t.compact th{font-size:9.5px;letter-spacing
 .prop{background:var(--surface);border-radius:14px;padding:12px;display:grid;gap:8px;border:1px solid var(--line);margin-top:8px;position:relative;overflow:hidden}
 .prop::before{content:"";position:absolute;inset:0 auto 0 0;width:4px;background:var(--wc)}
 .prop.off{opacity:.45}
+.prop.credit{opacity:.7;background:var(--surface)}
+.prop.credit .nm{font-weight:600}
 .prop .top1{display:flex;gap:8px;align-items:center}
 .prop .top1 input[type=checkbox]{width:20px;height:20px;flex:none}
 .prop .nm{flex:1;min-width:0;font-weight:600}
@@ -216,6 +218,7 @@ const fmtShort = k => { const d = parseKey(k); return d.getDate()+' '+MON[d.getM
 const fmtDay = k => { const t = todayKey(); if (k === t) return 'Today'; if (k === addDays(t,-1)) return 'Yesterday'; const d = parseKey(k); return DOW[d.getDay()]+', '+d.getDate()+' '+MON[d.getMonth()]; };
 const uid = () => Math.random().toString(36).slice(2,8) + Date.now().toString(36).slice(-4);
 const money = v => { v = Math.round(v || 0); return (v < 0 ? '−' : '') + Math.abs(v).toLocaleString('en-US'); };
+const money2 = v => { const n = Math.round((v || 0) * 100) / 100; return (n < 0 ? '−' : '') + Math.abs(n).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}); };
 const signed = v => (v > 0.5 ? '+' : '') + money(v);
 const norm = s => String(s||'').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9؀-ۿ ]+/g,' ').replace(/\s+/g,' ').trim();
 function calc(str) {
@@ -2014,7 +2017,6 @@ Reply with only JSON: {"receipts":[{"merchant":"","date":"YYYY-MM-DD or null","t
 }
 function buildProposals(res, c, lm, src) {
   const t = todayKey(), props = [];
-  S._disc = null;
   for (const rc of (res?.receipts || [])) {
     const date = rc.date && /^\d{4}-\d{2}-\d{2}$/.test(rc.date) && rc.date <= t ? rc.date : t;
     const lines = (rc.lines || []).filter(l => l && (l.name || rc.merchant) && +l.amount);
@@ -2033,14 +2035,11 @@ function buildProposals(res, c, lm, src) {
     }
     const rest = Math.round(((+rc.total || 0) - sum) * 100) / 100;
     if (lines.length > 1 && Math.abs(rest) >= 1) {   // tax, service, delivery, discounts
+      const main = Object.entries(props.slice(-lines.length).reduce((m,p) => (m[p.wallet] = (m[p.wallet]||0) + p.amount, m), {})).sort((a,b)=>b[1]-a[1])[0]?.[0] || S.lastWallet;
       if (rest < 0) {
-        // a discount is folded into the largest line, never listed as an expense of its own
-        const grp = props.slice(-lines.length);
-        const big = grp.slice().sort((a, b) => b.amount - a.amount)[0];
-        if (big) big.amount = Math.round((big.amount + rest) * 100) / 100;
-        S._disc = {amount: Math.abs(rest), merchant: rc.merchant || ''};
+        // the discount is a credit of its own: the item rows keep the prices printed on the paper
+        props.push({id: uid(), name: 'خصم', merchant: rc.merchant || '', amount: rest, qty: 1, wallet: main, itemId: null, date, why: 'discount on this receipt · reduces ' + WL[main].label, on: true, credit: true});
       } else {
-        const main = Object.entries(props.slice(-lines.length).reduce((m,p) => (m[p.wallet] = (m[p.wallet]||0) + p.amount, m), {})).sort((a,b)=>b[1]-a[1])[0]?.[0] || S.lastWallet;
         props.push({id: uid(), name: 'Fees / tax' + (rc.merchant ? ' · ' + rc.merchant : ''), merchant: rc.merchant || '', amount: rest, qty: 1, wallet: main, itemId: null, date, why: 'difference between the lines and the receipt total', on: true});
       }
     }
@@ -2054,17 +2053,18 @@ function buildProposals(res, c, lm, src) {
 function renderProposals() {
   const props = S._props, c = S.data.cycles.find(x => x.id === S._propCycle) || curCycle();
   if (!props.length) { $('#sc-out').innerHTML = `<div class="banner warn" style="margin-top:12px">No expenses found. Try a clearer photo or paste the text.</div>`; return; }
-  const on = props.filter(p => p.on), byW = WALLETS.map(w => ({w, s: on.filter(p => p.wallet === w.k).reduce((s,p)=>s+p.amount,0)})).filter(x => Math.abs(x.s) > 0);
+  const on = props.filter(p => p.on), items = props.filter(p => !p.credit);
+  const byW = WALLETS.map(w => ({w, s: on.filter(p => p.wallet === w.k).reduce((s,p)=>s+p.amount,0)})).filter(x => Math.abs(x.s) > 0);
   const pool = w => w === 'home' ? listItems(c) : w === 'utilities' ? billItems(c) : [];
-  $('#sheet-b').innerHTML = `<div class="banner sand"><b>Check before saving.</b> ${props.length} expense${props.length>1?'s':''} found. Each is routed to a wallet — tap another wallet to move it, untick anything you don’t want.</div>${ocrPanel()}
-    <div class="seg" style="margin-top:10px">${byW.map(x => `<span class="pill" style="--wc:${x.w.color}"><span class="dot" style="margin-right:6px"></span>${x.w.label} ${money(x.s)}</span>`).join('')}</div>
+  $('#sheet-b').innerHTML = `<div class="banner sand"><b>Check before saving.</b> ${items.length} expense${items.length>1?'s':''} found. Each is routed to a wallet — tap another wallet to move it, untick anything you don’t want.</div>${ocrPanel()}
+    <div class="seg" style="margin-top:10px">${byW.map(x => `<span class="pill" style="--wc:${x.w.color}"><span class="dot" style="margin-right:6px"></span>${x.w.label} ${money2(x.s)}</span>`).join('')}</div>
     ${props.map(p => { const w = WL[p.wallet], pl = pool(p.wallet);
-      return `<div class="prop ${p.on ? '' : 'off'}" style="--wc:${w.color}">
-        <div class="top1"><input type="checkbox" data-pon="${p.id}" ${p.on ? 'checked' : ''} aria-label="Include ${esc(p.name)}"><div class="nm">${esc(p.shown || p.name)}${p.qty > 1 ? ` <span class="muted" style="font-size:12px">×${p.qty}</span>` : ''} ${p.dup ? '<span class="tag dup">already logged?</span>' : ''}<div class="why">${esc(p.merchant && p.merchant !== p.name ? p.merchant + ' · ' : '')}${fmtDay(p.date)} · ${esc(p.why)}</div></div><input class="amt num" inputmode="decimal" data-pamt="${p.id}" value="${p.amount}" aria-label="Amount"></div>
+      return `<div class="prop ${p.on ? '' : 'off'}${p.credit ? ' credit' : ''}" style="--wc:${w.color}">
+        <div class="top1"><input type="checkbox" data-pon="${p.id}" ${p.on ? 'checked' : ''} aria-label="Include ${esc(p.name)}"><div class="nm">${esc(p.shown || p.name)}${p.qty > 1 ? ` <span class="muted" style="font-size:12px">×${p.qty}</span>` : ''} ${p.dup ? '<span class="tag dup">already logged?</span>' : ''}${p.credit ? '<span class="tag">credit</span>' : ''}<div class="why">${esc(p.merchant && p.merchant !== p.name ? p.merchant + ' · ' : '')}${fmtDay(p.date)} · ${esc(p.why)}</div></div><input class="amt num" inputmode="decimal" data-pamt="${p.id}" value="${p.amount}" aria-label="Amount"></div>
         <div class="mini">${WALLETS.map(x => `<button class="${p.wallet===x.k?'on':''}" style="--wc:${x.color}" data-act="pwallet" data-v="${p.id}|${x.k}"><span class="dot"></span>${x.label}</button>`).join('')}</div>
         ${pl.length ? `<select class="inp" data-pitem="${p.id}" style="padding:7px 10px;font-size:14px" aria-label="Planned item"><option value="">Other ${w.label}</option>${pl.map(i => `<option value="${i.id}" ${p.itemId===i.id?'selected':''}>${esc(i.name)}</option>`).join('')}</select>` : ''}
-      </div>`; }).join('')}${S._disc ? `<div class="muted" style="font-size:13px;margin:10px 2px 0">خصم ${money(S._disc.amount)}− <span style="opacity:.75">· already taken off the line above</span></div>` : ''}`;
-  $('#sheet-f').innerHTML = `<button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="pconfirm">Confirm ${on.length} · ${money(on.reduce((s,p)=>s+p.amount,0))}</button>`;
+      </div>`; }).join('')}`;
+  $('#sheet-f').innerHTML = `<button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="pconfirm">Confirm ${on.filter(p=>!p.credit).length} · ${money2(on.reduce((s,p)=>s+p.amount,0))}</button>`;
 }
 function confirmProposals() {
   const props = S._props.filter(p => p.on && +p.amount); if (!props.length) { toast('Nothing selected.'); return; }
@@ -2244,4 +2244,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-    </html>
+  </html>
