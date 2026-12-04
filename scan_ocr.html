@@ -1262,16 +1262,30 @@ async function runScanLocal() {
   }
 }
 function mergeOrderRows(a, b) {
-  const out = (a ? a.rows : []).map(r => ({...r}));
-  if (b && b.rows) for (const rb of b.rows) {
-    const hit = out.find(r => norm(r.name).slice(0, 12) === norm(rb.name).slice(0, 12) || Math.abs(norm(r.name).length - norm(rb.name).length) < 3 && norm(r.name).slice(0, 8) === norm(rb.name).slice(0, 8));
-    if (hit) { if (!hit.price && rb.price) hit.price = rb.price; if (rb.qty && rb.qty !== hit.qty && rb.qty === 1) hit.qty = hit.qty; }
-    else out.push({...rb});
+  const A = (a && a.rows) || [], B = (b && b.rows) || [];
+  const base = B.length >= A.length ? B : A;
+  const other = B.length >= A.length ? A : B;
+  const toks = s => norm(s).split(/[^a-z0-9]+/).filter(w => w.length > 2);
+  const sim = (x, y) => {
+    const tx = toks(x), ty = toks(y);
+    if (!tx.length || !ty.length) return 0;
+    const set = new Set(ty); let hit = 0;
+    for (const w of tx) if (set.has(w)) hit++;
+    return hit / Math.min(tx.length, ty.length);
+  };
+  const out = base.map(r => ({...r}));
+  for (const r of other) {
+    let best = null, bestS = 0;
+    for (const o of out) { const sc = sim(r.name, o.name); if (sc > bestS) { bestS = sc; best = o; } }
+    if (best && bestS >= 0.5) {
+      if (!best.price && r.price) best.price = r.price;
+      if ((r.qty || 1) > (best.qty || 1)) best.qty = r.qty;
+    } else out.push({...r});
   }
   const mode = (a && a.mode) || 'line';
   const items = out.filter(r => r.price > 0).map(r => ({name: r.name + (r.size ? ' · ' + r.size : ''), price: r.price, qty: r.qty || 1,
     amount: Math.round((mode === 'unit' ? r.price * (r.qty || 1) : r.price) * 100) / 100}));
-  return {rows: out, items, total: Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100, mode};
+  return {rows: out, items, total: Math.round(items.reduce((s2, i2) => s2 + i2.amount, 0) * 100) / 100, mode};
 }
 function receiptsFromText(text, lm) {
   const out = [];
@@ -1549,4 +1563,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-  </html>
+    </html>
