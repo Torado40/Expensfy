@@ -1530,6 +1530,7 @@ async function runScanLocal() {
         }
         S._ocrEngine = engine;
         const order1 = (engine === 'Paddle') ? parseOrderLines(lines, S.data.orderPriceMode || 'line') : parseOrderScreen(words, S.data.orderPriceMode || 'line');
+        try { window.__ppdebug = {engine: engine, lines: (lines || []).map(l => ({y: Math.round(l.y0), x: Math.round(l.x0), t: l.text})), rows: order1 ? order1.rows.map(r => [r.name, r.price, r.qty]) : null}; } catch (e) {}
         let rc = null;
         if (order1 && order1.rows.length >= 2) {
           // second pass at a bigger scale: some prices drop out at any single scale
@@ -1911,4 +1912,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-                                              </html>
+    </html>
