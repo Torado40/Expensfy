@@ -643,26 +643,372 @@ function openScan() {
     <div id="sc-thumbs" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"></div>
     <label class="f" style="margin-top:10px">Or paste text <span class="hint">· e.g. a bank SMS</span><textarea id="sc-text" class="inp" rows="3" placeholder="Paste a message or list of expenses"></textarea></label>
     ${has ? '<label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted);margin-top:8px"><input id="sc-nokey" type="checkbox" style="width:18px;height:18px"> Read on this phone instead of Claude</label>' : ''}
+    <div id="sc-keyrow" style="margin-top:10px">
+      <label class="f">Gemini API key <span class="hint">· stays on this phone, never sent anywhere but Google</span>
+        <input id="sc-key" class="inp" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key once">
+      </label>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+        <button class="btn sand" data-act="sckey">Save key</button>
+        <span id="sc-keystate" class="muted" style="font-size:13px"></span>
+      </div>
+    </div>
     <div id="sc-out"></div>`, `<button class="btn primary" data-act="scgo">Read & route</button>`);
   const add = async e => { for (const f of [...e.target.files].slice(0, 6 - S._scan.images.length)) { const d = await shrinkImage(f); if (d) S._scan.images.push(d); } e.target.value = '';
     $('#sc-thumbs').innerHTML = S._scan.images.map(d => `<img src="${d}" alt="" style="width:64px;height:64px;object-fit:cover;border-radius:10px">`).join(''); };
   $('#sc-cam').addEventListener('change', add); $('#sc-pick').addEventListener('change', add);
+  const ks = $('#sc-keystate'), ki = $('#sc-key');
+  if (ks) ks.textContent = geminiKey() ? 'Key saved on this device.' : 'No key yet — the page reads on this phone instead.';
+  if (ki && geminiKey()) ki.placeholder = 'Saved — paste a new key to replace it';
+}
+
+// ---------- Gemini vision reader (primary when a key is saved) ----------
+const GEMINI_MODEL = ''; // empty: pick a flash model from the key's own model list
+const GEMINI_PROMPT = [
+  'You read expense evidence from a photo and return strict JSON only, no prose.',
+  'The image may be a grocery app order screen (English UI) or a paper receipt (Arabic or English).',
+  'Return exactly this shape:',
+  '{"kind":"order"|"receipt","merchant":"","date":"YYYY-MM-DD or empty","currency":"EGP","items":[{"name":"","name_en":"","qty":1,"unit_price":0,"line_total":0}],"discount":0,"printed_total":0,"payment_method":""}',
+  'Rules: line_total is the amount printed for that line (on an app order screen the EGP figure is the line total, not the unit price).',
+  'qty is the printed quantity, 1 if none is shown. discount is a positive number if a discount line exists, else 0.',
+  'printed_total is the total printed on the document, 0 if absent. payment_method is like "card", "cash", "instapay" or empty.',
+  'For Arabic item names keep name in Arabic exactly as printed and put a short English gloss in name_en; if unsure leave name_en empty rather than guessing.',
+  'Numbers must be plain JSON numbers with a dot decimal separator. Never invent an item that is not in the image.'
+].join(' ');
+function geminiKey() { try { return localStorage.getItem('tally_gemini_key') || ''; } catch (e) { return ''; } }
+async function geminiModel(key) {
+  if (GEMINI_MODEL) return GEMINI_MODEL;
+  let cached = ''; try { cached = localStorage.getItem('tally_gemini_model') || ''; } catch (e) {}
+  if (cached) return cached;
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {headers: {'x-goog-api-key': key}});
+  const txt = await r.text();
+  if (!r.ok) throw new Error('Model list failed (' + r.status + '): ' + txt.slice(0, 500));
+  let j; try { j = JSON.parse(txt); } catch (e) { throw new Error('Model list unreadable: ' + txt.slice(0, 300)); }
+  const names = (j.models || [])
+    .filter(m => (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0)
+    .map(m => String(m.name || '').replace(/^models\//, ''))
+    .filter(n => /flash/i.test(n) && !/image|tts|live|audio|video|embedding/i.test(n));
+  if (!names.length) throw new Error('No flash model on this key. Models seen: ' + (j.models || []).map(m => m.name).slice(0, 12).join(', '));
+  try { localStorage.setItem('tally_gemini_model', names[0]); } catch (e) {}
+  return names[0];
+}
+async function geminiRead(images, key) {
+  const model = await geminiModel(key);
+  const parts = [{text: GEMINI_PROMPT}].concat(images.map(d => ({inline_data: {mime_type: 'image/jpeg', data: String(d).split(',')[1]}})));
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'x-goog-api-key': key},
+    body: JSON.stringify({contents: [{parts: parts}], generationConfig: {temperature: 0, responseMimeType: 'application/json'}})
+  });
+  const txt = await r.text();
+  if (!r.ok) throw new Error('Gemini ' + r.status + ' (' + model + '): ' + txt.slice(0, 700));
+  let j; try { j = JSON.parse(txt); } catch (e) { throw new Error('Gemini reply unreadable: ' + txt.slice(0, 400)); }
+  const cand = (j.candidates || [])[0];
+  const out = cand && cand.content && (cand.content.parts || []).map(p => p.text || '').join('');
+  if (!out) throw new Error('Gemini returned no text (' + model + '): ' + txt.slice(0, 500));
+  const clean = out.replace(/^\s*```(?:json)?/i, '').replace(/```\s*$/, '').trim();
+  let data; try { data = JSON.parse(clean); } catch (e) { throw new Error('Gemini JSON did not parse: ' + out.slice(0, 600)); }
+  return {data: data, model: model};
+}
+function receiptFromGemini(j, lm) {
+  const items = (j.items || []).map(it => {
+    const qty = Number(it.qty) > 0 ? Number(it.qty) : 1;
+    const lt = Number(it.line_total);
+    const up = Number(it.unit_price);
+    const amount = isFinite(lt) && lt > 0 ? lt : (isFinite(up) ? up * qty : 0);
+    const nm = String(it.name || '').trim();
+    const en = String(it.name_en || '').trim();
+    return {name: en && en !== nm ? en + ' · ' + nm : nm, amount: Math.round(amount * 100) / 100, qty: qty, unit: isFinite(up) ? up : null, wallet: null, itemId: null};
+  }).filter(it => it.name && it.amount > 0);
+  const total = Number(j.printed_total) > 0 ? Math.round(Number(j.printed_total) * 100) / 100 : Math.round(items.reduce((a, b) => a + b.amount, 0) * 100) / 100;
+  return {kind: j.kind === 'order' ? 'order' : 'receipt', merchant: String(j.merchant || '').trim() || 'Expense',
+    date: dateKeyOf(String(j.date || '')) || todayKey(), total: total, lines: items,
+    discount: Number(j.discount) || 0, payment: String(j.payment_method || ''), currency: String(j.currency || 'EGP')};
+}
+async function runScanGemini(key) {
+  const sc = S._scan, out = $('#sc-out'), c = curCycle(), lm = learnedMap();
+  $('#sheet-f').hidden = true;
+  out.innerHTML = '<div class="empty"><b>Reading with Gemini…</b><span class="muted" style="font-size:13px">Sending the image to Google with your key.</span></div>';
+  try {
+    const res = await geminiRead(sc.images, key);
+    const rc = receiptFromGemini(res.data, lm);
+    if (!rc.lines.length) { out.innerHTML = '<div class="banner warn">Gemini found no line items. Its answer was: ' + esc(JSON.stringify(res.data).slice(0, 500)) + '</div>'; return; }
+    S._ocrText = JSON.stringify(res.data).slice(0, 2000);
+    S._ocrEngine = 'Gemini ' + res.model;
+    buildProposals({receipts: [rc]}, c, lm, 'Gemini · ' + res.model);
+  } catch (e) {
+    $('#sheet-f').hidden = false;
+    out.innerHTML = '<div class="banner warn" style="margin-top:12px">' + esc((e && e.message) ? e.message : String(e)) + '</div>';
+  }
 }
 
 // ---------- Tally on-device reader: OCR on this phone, then the same routing ----------
-const OCR_SRC = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
-const OCR_CORE = 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0';
+// ---------- engine two: PP-OCRv4 via onnxruntime-web (inlined) ----------
+/* Tally on-device reader, engine two: PP-OCRv4 detection + recognition via onnxruntime-web.
+   Loaded by scan_ocr.html. Returns words in the shape parseOrderScreen already consumes:
+   [{text, bbox:{x0,y0,x1,y1}, confidence}]
+   Models and dictionary are public and CORS-enabled for torado40.github.io (verified). */
+
+const PP_DET = 'https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx';
+const PP_REC = 'https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx';
+const PP_DICT = 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt';
+const PP_ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js';
+const PP_ORT_DIR = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
+
+let ppP = null, PP_ENGINE = '';
+const ppState = {det: null, rec: null, dict: null};
+
+function ppScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.async = true; s.src = src;
+    s.onload = () => res();
+    s.onerror = () => rej(new Error('failed to load ' + src.split('/').pop()));
+    document.head.appendChild(s);
+  });
+}
+
+function ppCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  return c;
+}
+
+function ppFromImage(src) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error('image decode failed'));
+    im.src = src;
+  });
+}
+
+async function loadPaddle() {
+  if (ppState.det && ppState.rec) return ppState;
+  if (ppP) return ppP;
+  ppP = (async () => {
+    if (!window.ort) await ppScript(PP_ORT);
+    if (!window.ort) throw new Error('onnxruntime-web missing');
+    ort.env.wasm.wasmPaths = PP_ORT_DIR;
+    ort.env.wasm.numThreads = 1;
+    const opts = {executionProviders: ['wasm'], graphOptimizationLevel: 'all'};
+    const [detBuf, recBuf, dictText] = await Promise.all([
+      fetch(PP_DET).then(r => { if (!r.ok) throw new Error('det model HTTP ' + r.status); return r.arrayBuffer(); }),
+      fetch(PP_REC).then(r => { if (!r.ok) throw new Error('rec model HTTP ' + r.status); return r.arrayBuffer(); }),
+      fetch(PP_DICT).then(r => { if (!r.ok) throw new Error('dictionary HTTP ' + r.status); return r.text(); })
+    ]);
+    ppState.det = await ort.InferenceSession.create(detBuf, opts);
+    ppState.rec = await ort.InferenceSession.create(recBuf, opts);
+    ppState.dict = dictText.split('\n').map(s => s.replace(/\r$/, ''));
+    PP_ENGINE = 'paddle';
+    return ppState;
+  })().catch(e => { ppP = null; throw e; });
+  return ppP;
+}
+
+/* detection: resize so the long side is <= maxSide and both sides are multiples of 32 */
+async function ppDetect(src, maxSide) {
+  const st = await loadPaddle();
+  const im = await ppFromImage(src);
+  const max = maxSide || 1280;
+  const r = Math.min(max / Math.max(im.width, im.height), 1);
+  const nw = Math.max(32, Math.round(im.width * r / 32) * 32);
+  const nh = Math.max(32, Math.round(im.height * r / 32) * 32);
+  const c = ppCanvas(nw, nh);
+  const g = c.getContext('2d');
+  g.drawImage(im, 0, 0, nw, nh);
+  const px = g.getImageData(0, 0, nw, nh).data;
+  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+  const plane = nw * nh;
+  const x = new Float32Array(3 * plane);
+  for (let i = 0, p = 0; i < plane; i++, p += 4) {
+    const r0 = px[p] / 255, g0 = px[p + 1] / 255, b0 = px[p + 2] / 255;
+    x[i] = (r0 - mean[0]) / std[0];
+    x[plane + i] = (g0 - mean[1]) / std[1];
+    x[2 * plane + i] = (b0 - mean[2]) / std[2];
+  }
+  const out = await st.det.run({[st.det.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, nh, nw])});
+  const map = out[st.det.outputNames[0]].data;
+  /* the prob map is usually the same size as the input; if not, sample it bilinearly */
+  const dims = out[st.det.outputNames[0]].dims;
+  const mh = dims[dims.length - 2], mw = dims[dims.length - 1];
+  return {prob: map, mw, mh, iw: im.width, ih: im.height, src};
+}
+
+function ppBoxes(d, opts) {
+  const th = (opts && opts.threshold) || 0.3;
+  const {prob, mw, mh, iw, ih} = d;
+  const sx = iw / mw, sy = ih / mh;
+  const mask = new Uint8Array(mw * mh);
+  for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) if (prob[y * mw + x] > th) mask[y * mw + x] = 1;
+  /* horizontal dilation, the same 25x5 kernel the reference pipeline uses */
+  const dil = new Uint8Array(mw * mh);
+  const kx = 12, ky = 2;
+  for (let y = 0; y < mh; y++) {
+    for (let x = 0; x < mw; x++) {
+      if (!mask[y * mw + x]) continue;
+      for (let dy = -ky; dy <= ky; dy++) {
+        const yy = y + dy; if (yy < 0 || yy >= mh) continue;
+        for (let dx = -kx; dx <= kx; dx++) {
+          const xx = x + dx; if (xx < 0 || xx >= mw) continue;
+          dil[yy * mw + xx] = 1;
+        }
+      }
+    }
+  }
+  const seen = new Uint8Array(mw * mh);
+  const boxes = [];
+  const stack = new Int32Array(mw * mh);
+  for (let start = 0; start < mw * mh; start++) {
+    if (!dil[start] || seen[start]) continue;
+    let sp = 0; stack[sp++] = start; seen[start] = 1;
+    let x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1;
+    while (sp) {
+      const p = stack[--sp];
+      const y = (p / mw) | 0, x = p - y * mw;
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = y + dy, xx = x + dx;
+        if (yy < 0 || yy >= mh || xx < 0 || xx >= mw) continue;
+        const q = yy * mw + xx;
+        if (dil[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; }
+      }
+    }
+    const w = (x1 - x0 + 1) * sx, h = (y1 - y0 + 1) * sy;
+    if (w < 16 || h < 8) continue;
+    const ex = 4, ey = h * 0.35;
+    boxes.push({
+      x0: Math.max(0, x0 * sx - ex), x1: Math.min(iw, (x1 + 1) * sx + ex),
+      y0: Math.max(0, y0 * sy - ey), y1: Math.min(ih, (y1 + 1) * sy + ey)
+    });
+  }
+  return boxes;
+}
+
+async function ppReadBox(src, box, maxW) {
+  const st = await loadPaddle();
+  const im = await ppFromImage(src);
+  const h = 48;
+  const pad = 2;
+  const bx = Math.max(0, box.x0 - pad), by = Math.max(0, box.y0 - pad);
+  const bw = Math.max(2, box.x1 - bx + pad), bh = Math.max(2, box.y1 - by + pad);
+  let nw = Math.round(bw * h / bh);
+  nw = Math.max(24, Math.min(nw, maxW || 400));
+  nw = Math.round(nw / 2) * 2;
+  const c = ppCanvas(nw, h);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, nw, h);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(im, bx, by, bw, bh, 0, 0, nw, h);
+  const px = g.getImageData(0, 0, nw, h).data;
+  const plane = nw * h;
+  const x = new Float32Array(3 * plane);
+  for (let i = 0, p = 0; i < plane; i++, p += 4) {
+    const v = (px[p] / 255 - 0.5) / 0.5;
+    x[i] = v; x[plane + i] = v; x[2 * plane + i] = v;
+  }
+  const out = await st.rec.run({[st.rec.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, h, nw])});
+  const t = out[st.rec.outputNames[0]];
+  const dims = t.dims;
+  const steps = dims[dims.length - 2], cls = dims[dims.length - 1];
+  const data = t.data;
+  const dict = st.dict;
+  let text = '', prev = -1, sum = 0, n = 0;
+  for (let s = 0; s < steps; s++) {
+    let bi = 0, bv = -1;
+    for (let k = 0; k < cls; k++) { const v = data[s * cls + k]; if (v > bv) { bv = v; bi = k; } }
+    if (bi !== 0) { sum += bv; n++; }
+    if (bi !== 0 && bi !== prev) {
+      const ch = dict[bi - 1];
+      if (ch != null) text += ch;
+    }
+    prev = bi;
+  }
+  return {text: text.trim(), confidence: n ? sum / n : 0};
+}
+
+/* whole-image read: words in the shape the row parser expects */
+async function paddleWords(src, opts) {
+  const o = opts || {};
+  const d = await ppDetect(src, o.maxSide);
+  const boxes = ppBoxes(d, o);
+  boxes.sort((a, b) => (a.y0 - b.y0) || (a.x0 - b.x0));
+  const words = [];
+  for (const b of boxes) {
+    let r;
+    try { r = await ppReadBox(src, b, o.maxWidth); } catch (e) { continue; }
+    if (!r.text) continue;
+    if (o.minConfidence != null && r.confidence < o.minConfidence) continue;
+    /* the row parser works on word boxes, the detector gives text lines: split the line into
+       tokens and spread them across the line box so name/price/qty columns still line up */
+    const toks = r.text.split(/\s+/).filter(Boolean);
+    const n = toks.length || 1;
+    const bw = b.x1 - b.x0;
+    for (let i = 0; i < toks.length; i++) {
+      const x0 = b.x0 + (i * bw) / n, x1 = b.x0 + ((i + 1) * bw) / n;
+      words.push({text: toks[i], bbox: {x0, y0: b.y0, x1, y1: b.y1}, confidence: Math.round(r.confidence * 100)});
+    }
+  }
+  return words;
+}
+
+async function paddleLines(src, opts) {
+  const o = opts || {};
+  const d = await ppDetect(src, o.maxSide);
+  const boxes = ppBoxes(d, o);
+  boxes.sort((a, b) => (a.y0 - b.y0) || (a.x0 - b.x0));
+  const out = [];
+  for (const b of boxes) {
+    let r;
+    try { r = await ppReadBox(src, b, o.maxWidth); } catch (e) { continue; }
+    if (!r.text) continue;
+    if (o.minConfidence != null && r.confidence < o.minConfidence) continue;
+    out.push({text: r.text, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, confidence: Math.round(r.confidence * 100)});
+  }
+  return out;
+}
+
+window.TallyPaddle = {loadPaddle, paddleWords, paddleLines, ppDetect, ppBoxes, ppReadBox, engine: () => PP_ENGINE};
+
+// ---------- end engine two ----------
+const OCR_BASE = './tess';
+const OCR_SRC = OCR_BASE + '/tesseract.min.js';
+const OCR_WORKER = OCR_BASE + '/worker.min.js';
+const OCR_CORE = OCR_BASE;
+const OCR_LANG = OCR_BASE;
+const OCR_CDN_SRC = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+const OCR_CDN_WORKER = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js';
+const OCR_CDN_CORE = 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0';
+const OCR_CDN_LANG = 'https://tessdata.projectnaptha.com/4.0.0';
+let OCR_FROM = 'local';
+let OCR_OPTS = {corePath: OCR_CORE, workerPath: OCR_WORKER, langPath: OCR_LANG};
 let ocrP = null;
+function loadScriptOnce(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script'); s.async = true; s.src = src;
+    s.onload = () => (window.Tesseract ? res(window.Tesseract) : rej(new Error('loaded but missing ' + src.split('/').pop())));
+    s.onerror = () => rej(new Error('failed to load ' + src.split('/').pop()));
+    document.head.appendChild(s);
+  });
+}
 function loadOcr() {
   if (window.Tesseract) return Promise.resolve(window.Tesseract);
   if (ocrP) return ocrP;
-  ocrP = new Promise((res, rej) => {
-    const s = document.createElement('script'); s.async = true; s.src = OCR_SRC;
-    s.onload = () => (window.Tesseract ? res(window.Tesseract) : rej(new Error('missing')));
-    s.onerror = () => { ocrP = null; rej(new Error('cdn')); };
-    document.head.appendChild(s);
-  });
+  ocrP = loadScriptOnce(OCR_SRC).then(T => { OCR_FROM = 'local'; return T; }).catch(() => loadScriptOnce(OCR_CDN_SRC).then(T => {
+    OCR_FROM = 'cdn';
+    OCR_OPTS = {corePath: OCR_CDN_CORE, workerPath: OCR_CDN_WORKER, langPath: OCR_CDN_LANG};
+    return T;
+  }).catch(e => { ocrP = null; throw e; }));
   return ocrP;
+}
+async function ocrCheck() {
+  const urls = [OCR_WORKER, OCR_CORE + '/tesseract-core-simd.wasm.js', OCR_LANG + '/eng.traineddata.gz'];
+  const bad = [];
+  await Promise.all(urls.map(async u => {
+    try { const r = await fetch(u, {method: 'HEAD'}); if (!r.ok) bad.push(u.split('/').pop() + ' (HTTP ' + r.status + ')'); }
+    catch (err) { bad.push(u.split('/').pop() + ' (unreachable)'); }
+  }));
+  return bad;
 }
 
 const AR_D = {'٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9','۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٫':'.'};
@@ -909,18 +1255,185 @@ function itemsFromRows(rows, printedTotal) {
   return {items, discount, cols: C};
 }
 
+// ---------- grocery-app order screen (English UI): rows of name / size / EGP price / qty ----------
+const SIZE_RE = /^\s*(?:\d+(?:[.,]\d+)?\s*(?:pcs?|pc|packs?|kg|g|gm|ml|l|litres?|liters?|ct|pca)|\d+\s*(?:pcs?|kg|g|ml|l))\b/i;
+function priceOf(tok) {
+  const raw = latin(String(tok || ''));
+  const hadMarker = /[°º]/.test(raw);
+  if (hadMarker) {
+    let d = raw.replace(/[^\d]/g, '');
+    if (/[.,]\d{2}/.test(raw)) { const v = numOf(raw.replace(/[^\d.,]/g, '')); if (v != null) return v; }
+    while (d.length > 3 && /0$/.test(d)) d = d.slice(0, -1);
+    if (d.length === 3 && /0$/.test(d)) d = d.slice(0, -1);
+    const v = parseInt(d, 10);
+    return isFinite(v) && v > 0 ? v : null;
+  }
+  const s = raw.replace(/[^\d.,]/g, '');
+  if (!/\d/.test(s)) return null;
+  if (/[.,]\d{2}$/.test(s)) { const v = numOf(s); return v == null ? null : v; }
+  const digits = s.replace(/[^\d]/g, '');
+  if (digits.length >= 3) { const v = parseInt(digits.slice(0, -2), 10) + parseInt(digits.slice(-2), 10) / 100; return isFinite(v) && v > 0 ? v : null; }
+  const v = numOf(s);
+  return v == null ? null : v;
+}
+function parseOrderScreen(words, priceMode) {
+  const ws = (words || []).filter(w => w && w.text && (w.confidence == null || w.confidence > 25))
+    .map(w => { const b = w.bbox || {}; return {t: stripMarks(w.text).trim(), x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, cy: (b.y0 + b.y1) / 2, h: (b.y1 - b.y0) || 16}; });
+  if (ws.length < 8) return null;
+  const W = Math.max.apply(null, ws.map(w => w.x1));
+  const hs = ws.map(w => w.h).sort((a, b) => a - b);
+  const medH = hs[Math.floor(hs.length / 2)] || 16;
+  ws.sort((a, b) => a.cy - b.cy);
+  const bands = [];
+  for (const w of ws) {
+    const b = bands[bands.length - 1];
+    if (b && Math.abs(w.cy - b.cy) < medH * 0.8) { b.w.push(w); b.cy = (b.cy * (b.w.length - 1) + w.cy) / b.w.length; }
+    else bands.push({cy: w.cy, w: [w]});
+  }
+  for (const b of bands) { b.w.sort((a, c) => a.x0 - c.x0); b.text = b.w.map(w => w.t).join(' '); }
+  const priceBands = bands.filter(b => /\bEGP\b/i.test(b.text));
+  if (priceBands.length < 2) return null;
+  const rows = [];
+  let start = 0;
+  for (let i = 0; i < priceBands.length; i++) {
+    const pb = priceBands[i];
+    const idx = bands.indexOf(pb);
+    const seg = bands.slice(start, idx);
+    start = idx + 1;
+    let price = null;
+    const after = pb.text.replace(/^.*?\bEGP\b/i, '');
+    const toks = after.split(/\s+/).filter(Boolean);
+    for (const t of toks) { const v = priceOf(t); if (v != null && v > 0) { price = v; break; } }
+    if (price == null) {
+      const egpW = pb.w.find(w => /\bEGP\b/i.test(w.t));
+      const ex = egpW ? egpW.x1 : pb.w[pb.w.length - 1].x1;
+      for (let k = 1; k <= 2 && price == null; k++) {
+        const nb = bands[idx + k];
+        if (!nb) break;
+        if (Math.abs(nb.cy - pb.cy) > medH * 3) break;
+        for (const w of nb.w) { if (Math.abs(w.x0 - ex) < 90 || Math.abs(w.x1 - ex) < 90) { const v = priceOf(w.t); if (v != null && v > 0) { price = v; break; } } }
+      }
+    }
+    let pbox = null;
+    {
+      const egpW = pb.w.find(w => /\bEGP\b/i.test(w.t));
+      const y0 = Math.min.apply(null, pb.w.map(w => w.y0)) - 4;
+      const y1 = Math.max.apply(null, pb.w.map(w => w.y1)) + 4;
+      if (egpW) {
+        const afterW = pb.w.filter(w => w.x0 > egpW.x1 - 6 && /[0-9°º.,]/.test(w.t));
+        if (afterW.length) pbox = {x0: Math.min.apply(null, afterW.map(w => w.x0)) - 8, x1: Math.max.apply(null, afterW.map(w => w.x1)) + 8, y0, y1};
+        else pbox = {x0: egpW.x1 + 2, x1: egpW.x1 + 220, y0, y1};
+      }
+    }
+    if (price == null && !pbox) continue;
+    let name = [], size = null, qty = null;
+    for (const b of seg) {
+      const q = b.w.filter(w => /^\d{1,2}$/.test(w.t) && w.x0 > W * 0.75);
+      if (q.length && qty == null) { qty = parseInt(q[q.length - 1].t, 10); }
+      const rest = b.w.filter(w => !(w.x0 > W * 0.75 && /^\d{1,2}$/.test(w.t)))
+        .filter(w => /[A-Za-z0-9]/.test(w.t));
+      const restText = rest.map(w => w.t).join(' ').trim();
+      if (!restText) continue;
+      if (SIZE_RE.test(restText) && restText.split(/\s+/).length <= 4) { if (!size) size = restText; continue; }
+      if (/order details|delivered|^paid|^total$|^subtotal|^item total|^fees?$|^delivery$/i.test(restText)) continue;
+      if (/^[<>=~!|°º&*]+$/.test(restText)) continue;
+      if (/[\u0600-\u06FF]/.test(restText)) continue;
+      name.push(restText);
+    }
+    const nm = clean(name.join(' ').replace(/\s{2,}/g, ' '));
+    if (!nm || nm.length < 3) continue;
+    if (!/[A-Za-z]{3}/.test(nm)) continue;
+    rows.push({name: nm, size: size || '', price: price == null ? 0 : Math.round(price * 100) / 100, qty: qty || 1, box: pbox});
+  }
+  if (!rows.length) return null;
+  const mode = priceMode || 'line';
+  const items = rows.map(r => ({name: r.name + (r.size ? ' · ' + r.size : ''), price: r.price, qty: r.qty,
+    amount: Math.round((mode === 'unit' ? r.price * r.qty : r.price) * 100) / 100}));
+  const total = Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100;
+  return {rows, items, total, mode, isOrder: true};
+}
+
+// ---------- order screen from line-level boxes (Paddle): fixed field order, spaces not needed ----------
+const spaceify = x => String(x || '').replace(/([A-Z]{2,})([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Za-z])(\d)/g, '$1 $2').replace(/(\d)([A-Za-z])/g, '$1 $2').replace(/\s{2,}/g, ' ').trim();
+function parseOrderLines(lines, priceMode) {
+  const L = (lines || []).map((l, i) => ({t: latin(String(l.text || '')).replace(/\s+/g, ''), y: (l.y0 != null ? l.y0 : i * 10), x0: (l.x0 || 0), x1: (l.x1 || 0), i}))
+    .filter(l => l.t.length > 0);
+  if (L.length < 6) return null;
+  L.sort((a, b) => a.y - b.y);
+  const priceIdx = [];
+  for (let i = 0; i < L.length; i++) if (/EGP/i.test(L[i].t)) priceIdx.push(i);
+  if (priceIdx.length < 2) return null;
+  const W = Math.max.apply(null, L.map(l => (l.x1 != null ? l.x1 : 0))) || 1;
+  const qtyToks = (lines || []).filter(l => l && /^\d{1,2}$/.test(String(l.text || '').trim()) && (l.x0 || 0) > W * 0.72)
+    .map(l => ({n: parseInt(String(l.text).trim(), 10), y: l.y0 != null ? l.y0 : 0}));
+  const rows = [];
+  let prev = -1;
+  for (const pi of priceIdx) {
+    const tail = L[pi].t.replace(/^.*?EGP/i, '');
+    const m = tail.match(/(\d[\d.,]*)/);
+    if (!m) { prev = pi; continue; }
+    const D = m[1].replace(/,/g, '');
+    let price = null, qty = null;
+    if (D.includes('.')) {
+      const mm = D.match(/^(\d+\.\d{2})(\d*)$/) || D.match(/^(\d+\.\d{1,2})/);
+      price = parseFloat(mm[1]);
+      if (mm[2]) qty = parseInt(mm[2], 10);
+    } else if (/00$/.test(D) && D.length >= 4) {
+      price = parseInt(D.slice(0, -2), 10);
+    } else if (D.length >= 3) {
+      price = parseInt(D.slice(0, -2), 10) + parseInt(D.slice(-2), 10) / 100;
+    } else {
+      price = parseInt(D, 10);
+    }
+    if (!(price > 0 && price < 20000)) { prev = pi; continue; }
+    let size = '', sizeIdx = -1;
+    for (let k = pi - 1; k > prev; k--) {
+      if (/\d+(pcs|pc|pack|packs|kg|gm|g|ml|l|litre|litres|liter|liters|ct)\b/i.test(L[k].t)) { size = spaceify(L[k].t); sizeIdx = k; break; }
+    }
+    const from = prev + 1, to = sizeIdx >= 0 ? sizeIdx : pi;
+    const nameParts = [];
+    for (let k = from; k < to; k++) {
+      const t2 = L[k].t;
+      if (/EGP/i.test(t2)) continue;
+      if (/^[0-9:.%\-+]+$/.test(t2)) continue;
+      if (/orderdetails|orderdetail|delivered|itemtotal|subtotal|^total$|^paid$|^fees?$|^delivery$/i.test(t2)) continue;
+      if (!/[A-Za-z]{3}/.test(t2)) continue;
+      nameParts.push(t2);
+    }
+    const nm = spaceify(nameParts.join(' '));
+    if (!nm || nm.length < 3) { prev = pi; continue; }
+    if (qty == null) {
+      let bestQ = null, bestD = 1e9;
+      for (const q of qtyToks) {
+        const d2 = L[pi].y - q.y;
+        if (d2 >= -10 && d2 < 80 && d2 < bestD) { bestD = d2; bestQ = q.n; }
+      }
+      if (bestQ) qty = bestQ;
+    }
+    rows.push({name: nm, size: size, price: Math.round(price * 100) / 100, qty: qty || 1});
+    prev = pi;
+  }
+  if (!rows.length) return null;
+  const mode = priceMode || 'line';
+  const items = rows.map(r => ({name: r.name + (r.size ? ' · ' + r.size : ''), price: r.price, qty: r.qty,
+    amount: Math.round((mode === 'unit' ? r.price * r.qty : r.price) * 100) / 100}));
+  const total = Math.round(items.reduce((s2, i2) => s2 + i2.amount, 0) * 100) / 100;
+  return {rows, items, total, mode, isOrder: true};
+}
+
 // ---------- routing gaps: shops that were missing from the built-in keyword list ----------
 for (const kw of ['amazon', 'amazon marketpl', 'amazon marketplace', 'amazon.eg', 'noon', 'jumia']) {
   if (!(KEYWORDS.personal || []).includes(kw)) (KEYWORDS.personal = KEYWORDS.personal || []).push(kw);
 }
 
 // ---------- image prep: grayscale, contrast, upscale ----------
-function prepImage(dataUrl) {
+function prepImage(dataUrl, targetW) {
   return new Promise(res => {
     const img = new Image();
     img.onload = () => {
       try {
-        const scale = Math.min(4, Math.max(1, 2400 / Math.max(img.width, img.height)));
+        const want = targetW || 2400;
+        const scale = Math.min(5, Math.max(1, want / Math.max(img.width, img.height)));
         const c = document.createElement('canvas');
         c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
         const g = c.getContext('2d');
@@ -947,7 +1460,7 @@ function prepImage(dataUrl) {
           }
           g.putImageData(d, 0, 0);
         } catch (e) {}
-        res(c.toDataURL('image/png'));
+        res({url: c.toDataURL('image/png'), w: c.width, h: c.height});
       } catch (e) { res(null); }
     };
     img.onerror = () => res(null);
@@ -1074,27 +1587,75 @@ function receiptsFromText(text, lm) {
 function ocrPanel() {
   if (!S._ocrText) return '';
   const t = latin(String(S._ocrText)).replace(/\s+/g, ' ').trim();
-  const shown = t.slice(0, 420);
+  const shown = t.slice(0, 1400);
   return `<details style="margin-top:10px"><summary class="muted" style="font-size:13px;cursor:pointer">What Tally read${t.length > shown.length ? ' (first part)' : ''}</summary><div class="muted" style="font-size:12px;margin-top:6px;line-height:1.5">${esc(shown)}</div></details>`;
 }
 async function runScanLocal() {
   const sc = S._scan, text = $('#sc-text').value.trim();
   const c = curCycle(), lm = learnedMap(), out = $('#sc-out');
   $('#sheet-f').hidden = true;
+  const prog = (i, n, label) => { out.innerHTML = `<div class="empty"><b>${label} ${i} of ${n}…</b><div id="ocr-p" style="font-size:22px;font-variant-numeric:tabular-nums">0%</div><span class="muted" style="font-size:13px">The reader downloads once (about 12 MB), then stays cached.</span></div><button class="btn block" data-act="scstop">Stop</button>`; };
   try {
     let receipts = [];
     if (sc.images.length) {
-      const T = await loadOcr();
+      let T = null;
+      try { T = await loadOcr(); } catch (e) { T = null; }
       const texts = [];
       for (let i = 0; i < sc.images.length; i++) {
         if (sc.cancel) throw {code: 'stop'};
-        out.innerHTML = `<div class="empty"><b>Reading image ${i + 1} of ${sc.images.length} on this phone…</b><div id="ocr-p" style="font-size:22px;font-variant-numeric:tabular-nums">0%</div><span class="muted" style="font-size:13px">The reader downloads once (about 12 MB), then stays cached.</span></div><button class="btn block" data-act="scstop">Stop</button>`;
-        const prep = await prepImage(sc.images[i]);
-        const r = await T.recognize(prep || sc.images[i], 'eng+ara', {corePath: OCR_CORE, tessedit_pageseg_mode: '4', logger: m => { const el = document.getElementById('ocr-p'); if (el && m && m.progress != null) el.textContent = Math.round(m.progress * 100) + '%'; }}, {text: true, blocks: true, tsv: true});
-        const d = (r && r.data) || {};
-        const t = d.text || '';
+        prog(i + 1, sc.images.length, 'Reading image');
+        const p1 = await prepImage(sc.images[i]);
+        const src = p1 ? p1.url : sc.images[i];
+        let t = '', words = null, lines = null, engine = '';
+        try {
+          if (!window.TallyPaddle) throw new Error('paddle missing');
+          const pl = await window.TallyPaddle.paddleLines(src, {maxSide: 1600, minConfidence: 0.5});
+          if (pl && pl.length >= 6) { lines = pl; t = pl.map(l => l.text).join('\n'); engine = 'Paddle'; }
+        } catch (e) {}
+        if (engine !== 'Paddle') {
+          if (!T) throw new Error('no reader available');
+          const r1 = await T.recognize(src, 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '6', logger: m => { const el = document.getElementById('ocr-p'); if (el && m && m.progress != null) el.textContent = Math.round(m.progress * 100) + '%'; }}, {text: true, blocks: true, tsv: true});
+          const d1 = (r1 && r1.data) || {};
+          t = d1.text || '';
+          words = wordsFromData(d1);
+          engine = 'Tesseract';
+        }
+        S._ocrEngine = engine;
+        const order1 = (engine === 'Paddle') ? parseOrderLines(lines, S.data.orderPriceMode || 'line') : parseOrderScreen(words, S.data.orderPriceMode || 'line');
+        try { window.__ppdebug = {engine: engine, lines: (lines || []).map(l => ({y: Math.round(l.y0), x: Math.round(l.x0), t: l.text})), rows: order1 ? order1.rows.map(r => [r.name, r.price, r.qty]) : null}; } catch (e) {}
+        let rc = null;
+        if (order1 && order1.rows.length >= 2) {
+          // second pass at a bigger scale: some prices drop out at any single scale
+          let order2 = null;
+          try {
+            const p2 = await prepImage(sc.images[i], 3400);
+            const r2 = await T.recognize(p2 ? p2.url : sc.images[i], 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '6', logger: () => {}}, {text: true, blocks: true, tsv: true});
+            const d2 = (r2 && r2.data) || {};
+            if (d2.text) t = t + '\n' + d2.text;
+            order2 = parseOrderScreen(wordsFromData(d2), S.data.orderPriceMode || 'line');
+          } catch (e) {}
+          let order3 = null;
+          try {
+            const p3 = await prepImage(sc.images[i], 2800);
+            const r3 = await T.recognize(p3 ? p3.url : sc.images[i], 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '6', logger: () => {}}, {text: true, blocks: true, tsv: true});
+            const d3 = (r3 && r3.data) || {};
+            order3 = parseOrderScreen(wordsFromData(d3), S.data.orderPriceMode || 'line');
+          } catch (e) {}
+          const merged = mergeOrderRows(order1, order2, order3);
+          rc = {kind: 'order', merchant: 'Grocery order', date: todayKey(), total: merged.total,
+            lines: merged.items.map(it => ({name: it.name, amount: it.amount, qty: it.qty, unit: it.price, wallet: null, itemId: null})),
+            orderMode: merged.mode, rowsFound: merged.rows.length};
+        } else if (/[\u0600-\u06FF]/.test(t)) {
+          prog(i + 1, sc.images.length, 'Reading Arabic on image');
+          const r2 = await T.recognize(p1 ? p1.url : sc.images[i], 'eng+ara', {...OCR_OPTS, tessedit_pageseg_mode: '6', logger: m => { const el = document.getElementById('ocr-p'); if (el && m && m.progress != null) el.textContent = Math.round(m.progress * 100) + '%'; }}, {text: true, blocks: true, tsv: true});
+          const d2 = (r2 && r2.data) || {};
+          t = (d2.text || t);
+          words = wordsFromData(d2);
+          rc = receiptFromOcr(t, words, lm);
+        } else {
+          rc = receiptFromOcr(t, words, lm);
+        }
         texts.push(t);
-        const rc = receiptFromOcr(t, wordsFromData(d), lm);
         if (rc) receipts.push(rc);
       }
       S._ocrText = texts.join('\n\n');
@@ -1103,19 +1664,101 @@ async function runScanLocal() {
       receipts = receiptsFromText(text, lm);
     }
     if (!receipts.length) { out.innerHTML = `<div class="banner warn" style="margin-top:12px">Couldn’t find an amount in that. Try a sharper, straight-on photo, or add the expense by hand.</div>`; $('#sheet-f').hidden = false; return; }
-    buildProposals({receipts}, c, lm, 'On-device reading');
+    buildProposals({receipts}, c, lm, 'On-device reading' + (S._ocrEngine ? ' · ' + S._ocrEngine : ''));
   } catch (e) {
     $('#sheet-f').hidden = false;
     if (e && e.code === 'stop') { out.innerHTML = ''; return; }
-    const msg = (e && (e.message === 'cdn' || e.message === 'missing'))
-      ? 'Couldn’t load the on-phone reader. It needs internet the first time — check your connection and try again.'
-      : 'Couldn’t read that image. Try a sharper, straight-on photo.';
+    const em = (e && e.message) ? String(e.message) : '';
+    const msg = (e && e.code === 'asset')
+      ? 'The on-phone reader is missing a file: ' + em + '. Nothing was saved.'
+      : (/failed to load|missing |loaded but missing/.test(em))
+      ? 'Couldn’t load the on-phone reader — ' + em + '. It needs internet the first time, so check your connection and try again.'
+      : 'Couldn’t read that image (' + (em || 'no detail') + '). Try a sharper, straight-on photo.';
     out.innerHTML = `<div class="banner warn" style="margin-top:12px">${esc(msg)}</div>`;
   }
+}
+async function cropDigits(T, srcUrl, box, scale) {
+  const im = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = srcUrl; });
+  const bw = Math.max(6, box.x1 - box.x0), bh = Math.max(6, box.y1 - box.y0);
+  const c = document.createElement('canvas');
+  c.width = Math.round(bw * scale); c.height = Math.round(bh * scale);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(im, box.x0, box.y0, bw, bh, 0, 0, c.width, c.height);
+  const r = await T.recognize(c, 'eng', {...OCR_OPTS, tessedit_pageseg_mode: '7', tessedit_char_whitelist: '0123456789.'}, {text: true});
+  return ((r && r.data && r.data.text) || '').trim();
+}
+function mergeOrderRows(a, b, c) {
+  const A = (a && a.rows) || [], B = (b && b.rows) || [];
+  const base = B.length >= A.length ? B : A;
+  const other = B.length >= A.length ? A : B;
+  const toks = s => norm(s).split(/[^a-z0-9]+/).filter(w => w.length > 2);
+  const sim = (x, y) => {
+    const tx = toks(x), ty = toks(y);
+    if (!tx.length || !ty.length) return 0;
+    const set = new Set(ty); let hit = 0;
+    for (const w of tx) if (set.has(w)) hit++;
+    return hit / Math.min(tx.length, ty.length);
+  };
+  const out = base.map(r => ({...r}));
+  for (const r of other) {
+    let best = null, bestS = 0;
+    for (const o of out) { const sc = sim(r.name, o.name); if (sc > bestS) { bestS = sc; best = o; } }
+    if (best && bestS >= 0.5) {
+      if (r.crop && r.price) best.price = r.price;
+      else if (!best.price && r.price) best.price = r.price;
+      if ((r.qty || 1) > (best.qty || 1)) best.qty = r.qty;
+    } else out.push({...r});
+  }
+  const voters = [].concat((c && c.rows) || [], other);
+  if (voters.length) {
+    for (const r of out) {
+      const votes = r.price ? [r.price] : [];
+      for (const e of voters) { if (e.price && sim(r.name, e.name) >= 0.5) votes.push(e.price); }
+      if (votes.length > 1) {
+        const cnt = {}; for (const v of votes) cnt[v] = (cnt[v] || 0) + 1;
+        let bv = votes[0], bc = 0; for (const k in cnt) if (cnt[k] > bc) { bc = cnt[k]; bv = Number(k); }
+        if (bc >= 2 && bc > (cnt[votes[0]] || 0)) r.price = bv;
+      }
+    }
+  }
+  const mode = (a && a.mode) || 'line';
+  const items = out.filter(r => r.price > 0).map(r => ({name: r.name + (r.size ? ' · ' + r.size : ''), price: r.price, qty: r.qty || 1,
+    amount: Math.round((mode === 'unit' ? r.price * (r.qty || 1) : r.price) * 100) / 100}));
+  return {rows: out, items, total: Math.round(items.reduce((s2, i2) => s2 + i2.amount, 0) * 100) / 100, mode};
+}
+function receiptsFromText(text, lm) {
+  const out = [];
+  if (isMessageText(text)) { const r = receiptFromOcr(text, null, lm); return r ? [r] : []; }
+  const blocks = String(text || '').split(/\n\s*\n/).map(b => b.trim()).filter(Boolean);
+  for (const b of blocks) {
+    const lines = b.split(/\r?\n/).map(clean).filter(Boolean);
+    const hasTotal = lines.some(l => TOTAL_LABEL.some(w => norm(l).includes(norm(w))));
+    const oneLiners = lines.filter(l => numbersIn(l).length === 1 && /[A-Za-z\u0600-\u06FF]{3}/.test(l));
+    if (!hasTotal && oneLiners.length >= 2) {
+      for (const l of oneLiners) {
+        const amt = numbersIn(l)[0].v;
+        const nm = clean(clean(l).replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, ' ').replace(/\b\d{1,2}[-/.]\d{1,2}[-/.](?:\d{2}|20\d{2})\b/g, ' ').replace(/[\d.,]+/g, ' ')) || 'Expense';
+        out.push({kind: 'message', merchant: nm, date: dateKeyOf(l) || dateKeyOf(b), total: amt, lines: [{name: nm, amount: amt, qty: 1, wallet: null, itemId: null}]});
+      }
+      continue;
+    }
+    const r = receiptFromOcr(b, null, lm); if (r) out.push(r);
+  }
+  return out;
+}
+function ocrPanel() {
+  if (!S._ocrText) return '';
+  const t = latin(String(S._ocrText)).replace(/\s+/g, ' ').trim();
+  const shown = t.slice(0, 420);
+  return `<details style="margin-top:10px"><summary class="muted" style="font-size:13px;cursor:pointer">What Tally read${t.length > shown.length ? ' (first part)' : ''}</summary><div class="muted" style="font-size:12px;margin-top:6px;line-height:1.5">${esc(shown)}</div></details>`;
 }
 async function runScan() {
   const sc = S._scan, text = $('#sc-text').value.trim();
   if (!sc.images.length && !text) { toast('Add a photo or paste some text first.'); return; }
+  const gk = geminiKey();
+  if (gk && sc.images.length) { await runScanGemini(gk); return; }
   const conf = aiConf();
   const local = !conf.key || !!($('#sc-nokey') && $('#sc-nokey').checked);
   if (local) { await runScanLocal(); return; }
@@ -1302,6 +1945,16 @@ document.addEventListener('click', e => {
     case 'toastact': S._toastAct?.(); $('#toast-root').innerHTML = ''; break;
     case 'scan': openScan(); break;
     case 'scgo': runScan(); break;
+    case 'sckey': {
+      const el = $('#sc-key');
+      const v = el ? el.value.trim() : '';
+      if (!v) { toast('Paste a key first.'); break; }
+      try { localStorage.setItem('tally_gemini_key', v); localStorage.removeItem('tally_gemini_model'); } catch (e) {}
+      if (el) el.value = '';
+      const ks = $('#sc-keystate'); if (ks) ks.textContent = 'Key saved on this device.';
+      toast('Gemini key saved on this phone.');
+      break;
+    }
     case 'scstop': rcCtl?.abort(); break;
     case 'pwallet': { const [id, w] = v.split('|'); const p = S._props.find(x => x.id === id); if (p) { p.wallet = w; p.why = 'you chose ' + WL[w].label; const c = S.data.cycles.find(x => x.id === S._propCycle) || curCycle(); p.itemId = matchItem(c, w, p.name)?.id || null; } renderProposals(); break; }
     case 'pconfirm': confirmProposals(); break;
@@ -1363,4 +2016,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-</html>
+    </html>
