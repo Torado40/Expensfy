@@ -10,7 +10,10 @@
 <meta name="apple-mobile-web-app-title" content="Tally">
 <title>Tally Wallets · scan test</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Figtree:wght@400;500;600;700&display=swap">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Figtree:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Figtree:wght@400;500;600;700&display=swap" media="print" onload="this.media='all';this.onload=null">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Figtree:wght@400;500;600;700&display=swap"></noscript>
 <style>
 /* Layout: deep-teal brand hero (money left today) over a 2×2 wallet grid; five bottom tabs; every capture flows through a confirm sheet. */
 :root{
@@ -353,6 +356,7 @@ function matchItem(c, wallet, text) {
 
 // ---------- render ----------
 function render() {
+  if (!window.__tallyReady) window.__tallyReady = performance.now();   // when the app first had something to show
   renderTabs();
   const a = $('#app');
   if (!S.data.cycles.length) { a.innerHTML = viewWelcome(); return; }
@@ -2216,14 +2220,21 @@ function parsePhrase(raw) {
   return { amount, wallet, note: keep.join(' ').trim(), raw: src.trim() };
 }
 function voiceOpen(p) {
-  const wallet = p.wallet || S.lastWallet;
+  const c0 = curCycle();
+  const guess = p.wallet ? null : classify(p.note || '');        // the scan route classifies the line before it routes it
+  const wallet = p.wallet || (guess && guess.w) || S.lastWallet;
   const entry = { id: null, date: todayKey(), wallet, amount: p.amount != null ? Math.abs(p.amount) : null, note: p.note || '' };
   openEntry(entry, wallet);
+  const c = cycleFor(entry.date) || c0;
+  const it = p.note ? matchItem(c, wallet, p.note) : null;        // same planned-item match the scan route runs
+  if (it) { S._form.itemId = it.id; syncForm(false); }
   const why = $('#en-why');
   if (why) {
     const bits = ['Heard “' + p.raw + '”'];
     if (p.amount == null) bits.push('amount not clear, add it');
-    if (!p.wallet) bits.push('no wallet heard, showing ' + WL[wallet].label);
+    if (!p.wallet) bits.push(guess && guess.w ? 'routed to ' + WL[wallet].label + ' (' + guess.why + ')' : 'no wallet heard, showing ' + WL[wallet].label);
+    if (it) bits.push('counts toward ' + it.name);
+    else if (['home', 'utilities'].includes(wallet)) bits.push('no planned item matched — tap one under Counts toward');
     why.textContent = bits.join(' · ');
   }
 }
@@ -2233,25 +2244,56 @@ function quickAdd(text) {
   if (p.amount == null && !p.note) { toast('Couldn’t read an amount or a note in that.'); return; }
   voiceOpen(p);
 }
-const VQ = { lang: 'ar-EG', rec: null, live: false };
+const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false };
 function vqSupported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); }
+function vqInApp() { try { return /Telegram|FBAN|FBAV|FB_IAB|Instagram|Line\/|MicroMessenger/i.test(navigator.userAgent || ''); } catch (e) { return false; } }
+const VQ_ERR = {
+  'service-not-allowed': 'Voice is blocked in this browser. Type it below, or use the 🎤 on your keyboard.',
+  'not-allowed': 'The microphone is blocked for this page. Allow it in your browser, or type it below.',
+  'audio-capture': 'No microphone was found on this device. Type it below, or use the 🎤 on your keyboard.',
+  'network': 'The voice service didn’t answer. Type it below, or use the 🎤 on your keyboard.',
+  'language-not-supported': 'This browser can’t listen in that language. Try the other one, or type it below.'
+};
+function vqDead(msg) {   // the mic cannot work here: say why, disable the button, put the cursor in the box
+  vqStop();
+  const mic = $('#vq-mic');
+  if (mic) {
+    mic.disabled = true;
+    mic.setAttribute('aria-disabled', 'true');
+    mic.classList.remove('primary');
+    mic.style.background = 'var(--surface-2)';
+    mic.style.color = 'var(--muted)';
+    mic.style.border = '1px dashed var(--line)';
+    mic.textContent = '🎤 Voice isn’t available in this browser';
+  }
+  const st = $('#vq-state');
+  if (st) { st.textContent = msg; st.style.color = 'var(--bad)'; }
+  const out = $('#vq-out');
+  if (out) out.textContent = 'Type “Reef 75 home”, or tap the 🎤 on your keyboard and say it.';
+  const i = $('#vq-in');
+  if (i) { try { i.focus(); const n = i.value.length; i.setSelectionRange(n, n); } catch (e) {} }
+}
 function vqSetLive(on) {
   VQ.live = on;
-  const b = $('#vq-mic'); if (b) { b.textContent = on ? '● Listening… tap to stop' : '🎙 Tap and say it'; b.classList.toggle('primary', !on); }
+  const b = $('#vq-mic'); if (b && !b.disabled) { b.textContent = on ? '● Listening… tap to stop' : '🎙 Tap and say it'; b.classList.toggle('primary', !on); }
   const st = $('#vq-state'); if (st) st.innerHTML = on ? '<span class="vq-live"><i></i>Listening in ' + (VQ.lang === 'ar-EG' ? 'Arabic' : 'English') + '</span>' : '';
 }
 function vqStop() { try { VQ.rec && VQ.rec.stop(); } catch (e) {} VQ.rec = null; vqSetLive(false); }
 function vqListen() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { toast('Voice needs Chrome or Android. Use the box to type it.'); return; }
+  if (!SR) { vqDead('This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'); return; }
+  if (vqInApp()) { vqDead('Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.'); return; }
   vqStop();
-  const r = new SR();
-  VQ.rec = r;
+  let r;
+  try { r = new SR(); } catch (e) { vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.'); return; }
+  VQ.rec = r; VQ.tried = false;
   r.lang = VQ.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
-  r.onstart = () => vqSetLive(true);
+  r.onstart = () => { VQ.tried = true; vqSetLive(true); };
   r.onerror = ev => {
-    vqSetLive(false);
-    const st = $('#vq-state'); if (st) st.textContent = ev.error === 'not-allowed' ? 'Mic blocked. Allow microphone for this page, or type it below.' : ev.error === 'no-speech' ? 'Nothing heard. Try again.' : 'Couldn’t hear that (' + ev.error + '). Type it below.';
+    const code = (ev && ev.error) || 'unknown';
+    if (code === 'aborted') { vqSetLive(false); return; }
+    if (code === 'no-speech') { vqSetLive(false); const st = $('#vq-state'); if (st) st.textContent = 'Nothing heard. Tap and say it again, or type it below.'; return; }
+    vqDead(VQ_ERR[code] || ('Voice stopped (' + code + '). Type it below, or use the 🎤 on your keyboard.'));
   };
   r.onresult = ev => {
     let txt = '';
@@ -2262,16 +2304,19 @@ function vqListen() {
     if (ev.results[ev.results.length - 1].isFinal && txt) { vqSetLive(false); quickAdd(txt); }
   };
   r.onend = () => { VQ.rec = null; vqSetLive(false); };
-  try { r.start(); } catch (e) { vqSetLive(false); }
+  try { r.start(); } catch (e) { vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.'); return; }
+  setTimeout(() => { if (VQ.rec === r && !VQ.live && !VQ.tried) vqDead('The mic didn’t answer. Type it below, or use the 🎤 on your keyboard.'); }, 4000);
 }
 function vqSheet() {
-  const sup = vqSupported();
+  const sup = vqSupported(), inapp = vqInApp(), typeFirst = !sup || inapp;
+  const why = !sup ? 'This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'
+    : 'Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.';
   openSheet('Voice entry', `<div style="display:grid;gap:10px;padding-top:2px">
-    ${sup ? `<button class="btn primary" id="vq-mic" style="font-size:16px;padding:18px" data-act="vqlisten">🎙 Tap and say it</button>
-    <div class="seg" style="justify-content:center"><button class="pill ${VQ.lang === 'ar-EG' ? 'on' : ''}" data-act="vqlang" data-v="ar-EG">عربي</button><button class="pill ${VQ.lang === 'en-US' ? 'on' : ''}" data-act="vqlang" data-v="en-US">English</button></div>
-    <div id="vq-state" class="muted" style="font-size:13px;min-height:18px"></div>` : `<p class="muted" style="margin:0;font-size:13px">This browser has no voice capture (iPhone Safari). Tap the box below and use the 🎤 on your keyboard, or type it.</p>`}
-    <div class="muted" id="vq-out" style="font-size:13px;min-height:20px" dir="auto">Say “Reef 75 home” or “ريف خمسة وسبعين بيت”.</div>
-    <label class="f">Or type it<input id="vq-in" placeholder="Reef 75 home" autocomplete="off" dir="auto"></label>
+    ${typeFirst ? '' : `<button class="btn primary" id="vq-mic" style="font-size:16px;padding:18px" data-act="vqlisten">🎙 Tap and say it</button>
+    <div class="seg" style="justify-content:center"><button class="pill ${VQ.lang === 'ar-EG' ? 'on' : ''}" data-act="vqlang" data-v="ar-EG">عربي</button><button class="pill ${VQ.lang === 'en-US' ? 'on' : ''}" data-act="vqlang" data-v="en-US">English</button></div>`}
+    <div id="vq-state" class="muted" style="font-size:13px;min-height:18px${typeFirst ? ';color:var(--bad)' : ''}">${typeFirst ? esc(why) : ''}</div>
+    <div class="muted" id="vq-out" style="font-size:13px;min-height:20px" dir="auto">${typeFirst ? 'Type' : 'Say'} “Reef 75 home” or “ريف خمسة وسبعين بيت”.</div>
+    <label class="f">${typeFirst ? 'Type it' : 'Or type it'}<input id="vq-in" placeholder="Reef 75 home" autocomplete="off" dir="auto"></label>
   </div>`, `<button class="btn primary" data-act="vqopen">Open confirm sheet</button>`);
   setTimeout(() => { const i = $('#vq-in'); if (i) i.focus(); }, 60);
 }
@@ -2387,4 +2432,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-  </html>
+</html>
