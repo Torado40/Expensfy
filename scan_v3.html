@@ -637,7 +637,11 @@ function saveEntry() {
   if (f.lines) e.lines = f.lines; if (f.receipt) e.receipt = f.receipt;
   if (!cycleFor(date)) toast('That date isn’t in any budget cycle. Adjust the cycle dates in Budgets.');
   const i = S.data.entries.findIndex(x => x.id === e.id);
-  if (i >= 0) S.data.entries[i] = e; else S.data.entries.push(e);
+  if (i >= 0) S.data.entries[i] = e; else {
+    S.data.entries.push(e);
+    const it = e.itemId ? itemById(e.itemId) : null;   // the same count the scan route adds when it confirms
+    if (it && it.group !== 'bills' && it.qty) it.bought = (+it.bought || 0) + 1;
+  }
   S.lastWallet = f.wallet; saveUi(); save(); closeSheet(); render();
   toast(`${i >= 0 ? 'Saved' : 'Added'} ${money(Math.abs(amount))} ${cur()} · ${WL[f.wallet].label}`);
 }
@@ -2434,4 +2438,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-      </html>
+    </html>
