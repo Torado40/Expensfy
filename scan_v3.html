@@ -2333,18 +2333,38 @@ function vqConfirm() {
   save(); closeSheet(); render();
   toast('Added ' + rows.length + ' expenses · ' + money(tot), { label: 'Undo', fn: () => { S.data.entries = S.data.entries.filter(e => !added.includes(e.id)); save(); render(); } });
 }
-const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false, dead: false, busy: false, seq: 0, sil: null, cap: null, arm: null, heard: '' };
+const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false, dead: false, busy: false,
+  gen: 0, started: 0, ended: 0, after: null, sil: null, cap: null, arm: null, wait: null,
+  heard: '', take: 0, freshened: false };
 const VQ_SILENCE_MS = 6000;    // quiet this long and we finalise whatever was heard
 const VQ_MAX_MS = 20000;       // hard stop, so the mic can never sit listening forever
+const vqRunning = () => VQ.started > VQ.ended;   // the shared instance has a take that has not ended yet
 function vqSupported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); }
 function vqInApp() { try { return /Telegram|FBAN|FBAV|FB_IAB|Instagram|Line\/|MicroMessenger/i.test(navigator.userAgent || ''); } catch (e) { return false; } }
+function vqIOS() {   // iPhone/iPad: every iOS browser is WebKit, and its speech service stalls after one use
+  try {
+    const ua = navigator.userAgent || '';
+    if (/iPhone|iPod|iPad/.test(ua)) return true;
+    if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true;   // iPadOS reports itself as a Mac
+    return false;
+  } catch (e) { return false; }
+}
 const VQ_ERR = {
-  'service-not-allowed': 'Voice is blocked in this browser. Type it below, or use the 🎤 on your keyboard.',
-  'not-allowed': 'The microphone is blocked for this page. Allow it in your browser, or type it below.',
-  'audio-capture': 'No microphone was found on this device. Type it below, or use the 🎤 on your keyboard.',
-  'network': 'The voice service didn’t answer. Type it below, or use the 🎤 on your keyboard.',
-  'language-not-supported': 'This browser can’t listen in that language. Try the other one, or type it below.'
+  'service-not-allowed': 'Voice is blocked in this browser.',
+  'not-allowed': 'The microphone is blocked for this page.',
+  'audio-capture': 'No microphone was found on this device.',
+  'network': 'The voice service didn’t answer.',
+  'language-not-supported': 'This browser can’t listen in that language.',
+  'aborted': 'The take was cut off.',
+  'no-speech': 'Nothing was heard.'
 };
+function vqLangName() { return VQ.lang === 'ar-EG' ? 'Arabic' : 'English'; }
+function vqSay(txt, bad) {   // the small live line: what the mic is doing, and any error name verbatim
+  const st = $('#vq-state');
+  if (!st) return;
+  st.textContent = txt || '';
+  st.style.color = bad ? 'var(--bad)' : '';
+}
 function vqSetLive(on) {
   VQ.live = on;
   const b = $('#vq-mic');
@@ -2352,76 +2372,83 @@ function vqSetLive(on) {
     if (VQ.busy) { b.textContent = '■ Stop listening'; b.classList.add('danger'); b.classList.remove('primary'); }
     else { b.textContent = '🎙 Tap and say it'; b.classList.remove('danger'); b.classList.add('primary'); }
   }
-  const st = $('#vq-state');
-  if (st && !VQ.dead) {
-    if (on) st.innerHTML = '<span class="vq-live"><i></i>Listening in ' + (VQ.lang === 'ar-EG' ? 'Arabic' : 'English') + '</span>';
-    else if (VQ.busy) st.textContent = 'Starting the mic…';
-    else st.innerHTML = '';
-  }
 }
-function vqKill() {   // detach and abort whatever instance is live, and stale-out its callbacks
-  VQ.seq++;
-  const r = VQ.rec; VQ.rec = null;
+function vqRec() {   // ONE recogniser for the whole page, kept across attempts
+  if (VQ.rec) return VQ.rec;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return null;
+  try { VQ.rec = new SR(); } catch (e) { VQ.rec = null; }
+  return VQ.rec;
+}
+function vqKill() {   // end the current attempt: stale-out its callbacks, clear its timers, stop the mic
+  VQ.gen++;
   VQ.busy = false; VQ.live = false;
   clearTimeout(VQ.sil); VQ.sil = null;
   clearTimeout(VQ.cap); VQ.cap = null;
   clearTimeout(VQ.arm); VQ.arm = null;
-  if (r) {
-    r.onstart = r.onresult = r.onerror = r.onend = r.onspeechstart = r.onspeechend = null;
-    try { r.abort(); } catch (e) {}
-  }
+  clearTimeout(VQ.wait); VQ.wait = null;
+  VQ.after = null;
+  if (VQ.rec && vqRunning()) { try { VQ.rec.abort(); } catch (e) {} }
   vqSetLive(false);
 }
-function vqStop() {   // the visible Stop control
+function vqStop() {   // the visible Stop control: keep and route whatever it has, partial or not
   const heard = String(VQ.heard || '').trim();
+  const i = $('#vq-in');
+  const typed = i ? String(i.value || '').trim() : '';
+  const txt = heard || typed;
   vqKill();
-  const st = $('#vq-state');
-  if (st && !VQ.dead) st.textContent = heard ? 'Stopped. Tap “Open confirm sheet” to use what it heard, or say it again.' : 'Stopped. Tap and say it again, or type it below.';
-  const i = $('#vq-in'); if (i && heard) i.value = heard;
+  if (txt) { quickAdd(txt); return; }   // route the partial line instead of throwing it away
+  vqSay('Stopped before anything was heard. Tap and say it again, or use the 🎤 button below.', true);
 }
 function vqFinish(why, txt) {   // one final result, quiet, or the cap: stop the mic, then route what we heard
   const heard = String(txt || VQ.heard || '').trim();
   vqKill();
   if (heard) { quickAdd(heard); return; }
-  const st = $('#vq-state');
-  if (st && !VQ.dead) st.textContent = why === 'cap' ? 'That took too long, so I stopped the mic. Tap and say it again, or type it below.' : 'Nothing heard. Tap and say it again, or type it below.';
+  vqSay(why === 'cap' ? 'That took too long, so I stopped the mic. Say it again, or use the 🎤 button below.'
+    : 'Nothing heard. Tap and say it again, or use the 🎤 button below.', true);
   const i = $('#vq-in'); if (i) { try { i.focus(); } catch (e) {} }
 }
-function vqDead(msg) {   // the mic cannot work here: say why, disable the button, put the cursor in the box
+function vqDead(msg) {   // the mic cannot work here: say why, point at the keyboard, put the cursor in the box
   VQ.dead = true;   // set before the kill so the trailing onend cannot wipe the message
   vqKill();
   const mic = $('#vq-mic');
   if (mic) {
     mic.disabled = true;
     mic.setAttribute('aria-disabled', 'true');
-    mic.classList.remove('primary');
+    mic.classList.remove('primary', 'danger');
     mic.style.background = 'var(--surface-2)';
     mic.style.color = 'var(--muted)';
     mic.style.border = '1px dashed var(--line)';
-    mic.textContent = '🎤 Voice isn’t available in this browser';
+    mic.textContent = '🎤 The browser mic isn’t working, use the keyboard';
   }
   const st = $('#vq-state');
   if (st) { st.textContent = msg; st.style.color = 'var(--bad)'; }
-  const out = $('#vq-out');
-  if (out) out.textContent = 'Type “Reef 75 home”, or tap the 🎤 on your keyboard and say it.';
   const i = $('#vq-in');
   if (i) { try { i.focus(); const n = i.value.length; i.setSelectionRange(n, n); } catch (e) {} }
 }
-function vqListen() {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { vqDead('This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'); return; }
-  if (vqInApp()) { vqDead('Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.'); return; }
-  vqKill();                       // never let two recognisers overlap
-  const my = VQ.seq;
-  let r;
-  try { r = new SR(); } catch (e) { vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.'); return; }
-  VQ.rec = r; VQ.busy = true; VQ.tried = false; VQ.heard = '';
-  const mine = () => my === VQ.seq && VQ.rec === r;
+function vqWaitThenStart(r) {   // the shared instance must finish its last take before it starts again
+  const go = timedOut => {
+    clearTimeout(VQ.wait); VQ.wait = null;
+    VQ.after = null;
+    if (timedOut) VQ.ended = VQ.started;   // it never sent its end: stop waiting on it for good
+    vqStart(r);
+  };
+  if (!vqRunning()) { go(false); return; }
+  vqSay('Closing the last take…');
+  VQ.after = go;
+  VQ.wait = setTimeout(() => go(true), 900);   // guard, so a missing onend cannot hang the button
+  try { r.abort(); } catch (e) {}
+}
+function vqStart(r) {
+  VQ.gen++; const my = VQ.gen;
+  VQ.busy = true; VQ.heard = ''; VQ.tried = false;
+  const mine = () => my === VQ.gen;
   const arm = () => { clearTimeout(VQ.sil); VQ.sil = setTimeout(() => { if (mine()) vqFinish('silence'); }, VQ_SILENCE_MS); };
+  // handlers are re-attached on every attempt, on the same instance
   r.lang = VQ.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
-  r.onstart = () => { if (!mine()) return; VQ.tried = true; vqSetLive(true); arm(); };
-  r.onspeechstart = () => { if (mine()) arm(); };
-  r.onspeechend = () => { if (mine()) arm(); };
+  r.onstart = () => { if (!mine()) return; VQ.tried = true; vqSetLive(true); vqSay('Listening in ' + vqLangName() + ' · take ' + VQ.take + ' · no speech yet'); arm(); };
+  r.onspeechstart = () => { if (mine()) { vqSay('Hearing you…'); arm(); } };
+  r.onspeechend = () => { if (mine()) { vqSay('Waiting for the result…'); arm(); } };
   r.onresult = ev => {
     if (!mine()) return;
     let txt = '', fin = false;
@@ -2431,64 +2458,108 @@ function vqListen() {
       VQ.heard = txt;
       const inp = $('#vq-in'); if (inp) inp.value = txt;
       const out = $('#vq-out'); if (out) out.textContent = '“' + txt + '”';
+      vqSay('Take ' + VQ.take + ' · heard: “' + txt + '”' + (fin ? ' · final' : ' · still listening'));
     }
     if (fin && txt) { vqFinish('final', txt); return; }
     arm();
   };
   r.onerror = ev => {
-    if (!mine()) return;
     const code = (ev && ev.error) || 'unknown';
+    if (VQ.after) return;                 // a take we are already replacing
+    if (!mine()) return;
     if (code === 'aborted') { vqKill(); return; }
-    if (code === 'no-speech') { vqKill(); const st = $('#vq-state'); if (st && !VQ.dead) st.textContent = 'Nothing heard. Tap and say it again, or type it below.'; return; }
-    vqDead(VQ_ERR[code] || ('Voice stopped (' + code + '). Type it below, or use the 🎤 on your keyboard.'));
+    if (code === 'no-speech') { vqKill(); vqSay('Mic error: no-speech · nothing was heard. Say it again, or use the 🎤 button below.', true); return; }
+    vqDead('Mic error: ' + code + ' · ' + (VQ_ERR[code] || 'the mic stopped.') + ' Use the 🎤 button below.');
   };
   r.onend = () => {               // ended without a final result: use what was heard, else say so
+    VQ.ended++;
+    if (VQ.after) { const f = VQ.after; VQ.after = null; clearTimeout(VQ.wait); VQ.wait = null; f(false); return; }
     if (!mine()) return;
     if (String(VQ.heard || '').trim()) { vqFinish('end', VQ.heard); return; }
     vqKill();
-    const st = $('#vq-state'); if (st && !VQ.dead) st.textContent = 'Nothing heard. Tap and say it again, or type it below.';
+    vqSay('The mic ended without a word (take ' + VQ.take + '). Say it again, or use the 🎤 button below.', true);
   };
-  const begin = n => {            // a previous recogniser can still be shutting down, so start can throw once
+  VQ.cap = setTimeout(() => { if (mine()) vqFinish('cap'); }, VQ_MAX_MS);   // armed once here; only a kill clears it
+  arm();   // the quiet timer runs from the start too, so it fires even if no recognition event ever arrives
+  vqSay('Opening the mic…');
+  vqSetLive(false);
+  const begin = n => {            // a take that is still shutting down can make start() throw
     if (!mine()) return;
-    try { r.start(); }
+    try { r.start(); VQ.started++; }
     catch (e) {
-      if (n < 2) { clearTimeout(VQ.arm); VQ.arm = setTimeout(() => begin(n + 1), 350); return; }
-      vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.');
+      if (n < 2) { clearTimeout(VQ.arm); VQ.arm = setTimeout(() => begin(n + 1), 400); vqSay('The mic is busy, trying again…'); return; }
+      if (!VQ.freshened) {                 // it will not restart: open one new instance for this tap
+        VQ.freshened = true;
+        const fresh = vqFresh();
+        if (fresh && fresh !== r) { vqSay('The mic was stuck, so I opened a new one…'); vqStart(fresh); return; }
+      }
+      vqDead('Mic error: ' + ((e && e.name) || 'start-failed') + ' · the mic could not start. Use the 🎤 button below.');
       return;
     }
     clearTimeout(VQ.arm);
-    VQ.arm = setTimeout(() => { if (mine() && !VQ.tried) vqDead('The mic didn’t answer. Type it below, or use the 🎤 on your keyboard.'); }, 5000);
+    VQ.arm = setTimeout(() => { if (mine() && !VQ.tried) vqDead('Mic error: no-start · the mic never answered. Use the 🎤 button below.'); }, 5000);
   };
-  VQ.cap = setTimeout(() => { if (mine()) vqFinish('cap'); }, VQ_MAX_MS);
   begin(0);
-  vqSetLive(false);   // shows the Stop control while we wait for the mic to start
+}
+function vqFresh() {   // last resort: an instance that never sent its end cannot be started again, so replace it once
+  try {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return null;
+    VQ.rec = new SR(); VQ.started = 0; VQ.ended = 0;
+    return VQ.rec;
+  } catch (e) { return null; }
+}
+function vqListen() {
+  if (vqInApp()) { vqDead('This is an in-app browser, where the mic is blocked. Use the 🎤 button below and the mic on your keyboard.'); return; }
+  const r = vqRec();
+  if (!r) { vqDead('This browser has no voice capture. Use the 🎤 button below and the mic on your keyboard.'); return; }
+  VQ.take++; VQ.freshened = false;   // one take number per tap, and one fresh instance allowed per tap
+  vqKill();                 // stale-out the old attempt, then start the same instance again
+  vqWaitThenStart(r);
+}
+function vqBody(ios) {
+  return `<div style="display:grid;gap:10px;padding-top:2px">
+    ${ios ? '' : `<button class="btn primary" id="vq-mic" style="font-size:16px;padding:18px" data-act="vqlisten">🎙 Tap and say it</button>
+    <div class="seg" style="justify-content:center"><button class="pill ${VQ.lang === 'ar-EG' ? 'on' : ''}" data-act="vqlang" data-v="ar-EG">عربي</button><button class="pill ${VQ.lang === 'en-US' ? 'on' : ''}" data-act="vqlang" data-v="en-US">English</button></div>`}
+    <div id="vq-state" class="muted" style="font-size:13px;min-height:18px" dir="auto"></div>
+    <button class="btn${ios ? ' primary' : ''}" id="vq-dictate" style="font-size:${ios ? 17 : 15}px;padding:${ios ? 20 : 14}px;line-height:1.3" data-act="vqdictate">${ios ? '🎤 Tap here, then tap the mic on your keyboard and speak' : 'Or tap here and use the 🎤 on your keyboard'}</button>
+    <label class="f">What was said<input id="vq-in" placeholder="Reef 75 home" autocomplete="off" dir="auto"></label>
+    <div class="muted" id="vq-out" style="font-size:13px;min-height:20px" dir="auto">Say “Reef 75 home”, or several at once: “ريف 75 ولبن 30 بيت”.</div>
+    <button class="btn primary" id="vq-route" style="font-size:16px;padding:16px" data-act="vqopen">Open confirm sheet</button>
+  </div>`;
 }
 function vqSheet() {
   VQ.dead = false;
   vqKill();
-  const sup = vqSupported(), inapp = vqInApp(), typeFirst = !sup || inapp;
-  const why = !sup ? 'This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'
-    : 'Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.';
-  openSheet('Voice entry', `<div style="display:grid;gap:10px;padding-top:2px">
-    ${typeFirst ? '' : `<button class="btn primary" id="vq-mic" style="font-size:16px;padding:18px" data-act="vqlisten">🎙 Tap and say it</button>
-    <div class="seg" style="justify-content:center"><button class="pill ${VQ.lang === 'ar-EG' ? 'on' : ''}" data-act="vqlang" data-v="ar-EG">عربي</button><button class="pill ${VQ.lang === 'en-US' ? 'on' : ''}" data-act="vqlang" data-v="en-US">English</button></div>`}
-    <div id="vq-state" class="muted" style="font-size:13px;min-height:18px${typeFirst ? ';color:var(--bad)' : ''}">${typeFirst ? esc(why) : ''}</div>
-    <div class="muted" id="vq-out" style="font-size:13px;min-height:20px" dir="auto">${typeFirst ? 'Type' : 'Say'} “Reef 75 home” or “ريف خمسة وسبعين بيت”.</div>
-    <label class="f">${typeFirst ? 'Type it' : 'Or type it'}<input id="vq-in" placeholder="Reef 75 home" autocomplete="off" dir="auto"></label>
-  </div>`, `<button class="btn primary" data-act="vqopen">Open confirm sheet</button>`);
-  setTimeout(() => { const i = $('#vq-in'); if (i) i.focus(); }, 60);
+  const ios = vqIOS();
+  openSheet('Voice entry', vqBody(ios), `<button class="btn" data-act="close">Cancel</button>`);
+  vqSay(ios ? 'Tap the 🎤 button, then the mic key on your keyboard, then “Open confirm sheet”.'
+    : 'Tap the mic, or use the 🎤 button and your keyboard, then “Open confirm sheet”.');
+  const i = $('#vq-in');   // this runs inside the tap, so iOS opens the keyboard straight away
+  if (i) { try { i.focus(); const n = i.value.length; i.setSelectionRange(n, n); } catch (e) {} }
 }
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const a = el.dataset.act, v = el.dataset.v;
   if (a === 'voice') { vqSheet(); return; }
   if (a === 'vqlisten') { VQ.busy ? vqStop() : vqListen(); return; }
-  if (a === 'vqlang') { VQ.lang = v; vqSheet(); return; }
-  if (a === 'vqopen') { const i = $('#vq-in'); quickAdd(i ? i.value : ''); return; }
+  if (a === 'vqlang') { VQ.lang = v; const ios = vqIOS(); vqKill(); vqSheet(); return; }
+  if (a === 'vqdictate') {
+    const i = $('#vq-in');
+    if (i) { try { i.focus(); const n = i.value.length; i.setSelectionRange(n, n); } catch (e) {} }
+    vqSay('Keyboard is open. Tap the 🎤 on it and say it, then tap “Open confirm sheet”.');
+    return;
+  }
+  if (a === 'vqopen') {
+    const i = $('#vq-in'); const t = i ? i.value : '';
+    if (i) { try { i.blur(); } catch (e) {} }   // drop the keyboard so the next sheet is not hidden behind it
+    quickAdd(t); return;
+  }
   if (a === 'vwallet') { const [id, w] = v.split('|'); const r = (S._vrows || []).find(x => x.id === id); if (r) { r.wallet = w; const c = curCycle(); r.itemId = matchItem(c, w, r.note)?.id || null; const it = r.itemId ? itemById(r.itemId) : null; r.why = it ? 'counts toward ' + it.name : ''; voiceRender(); } return; }
   if (a === 'vdrop') { S._vrows = (S._vrows || []).filter(x => x.id !== v); if (!S._vrows.length) { closeSheet(); return; } voiceRender(); return; }
   if (a === 'vconfirm') { vqConfirm(); return; }
 });
+
 document.addEventListener('submit', e => {
   if (e.target.id !== 'qa-form') return;
   e.preventDefault();
