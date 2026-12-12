@@ -184,6 +184,8 @@ table.t.compact{font-size:12px}table.t.compact th{font-size:9.5px;letter-spacing
 .actions{grid-template-columns:1fr 1fr}
 .action.voice{grid-column:1 / -1;background:var(--brand);color:var(--brand-ink);box-shadow:var(--shadow)}
 .action.voice.listening{background:var(--bad);color:#fff}
+.vqrow{border:1px solid var(--line);border-radius:14px;padding:10px;margin-top:10px;display:grid;gap:8px;--wc:var(--brand)}
+.amt.vq-need{border:2px solid var(--bad)!important}
 .qa{display:flex;gap:8px;margin-top:10px}
 .qa-in{flex:1;min-width:0;border:1px solid var(--line);background:var(--surface);border-radius:14px;padding:12px 14px;font:500 16px var(--f-body);color:var(--ink)}
 .qa-in::placeholder{color:var(--faint)}
@@ -577,7 +579,7 @@ function viewSettings() {
 function openSheet(title, body, foot = '') {
   $('#sheet-root').innerHTML = `<div class="scrim" data-act="scrim"><div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="sheet-h"><h2>${esc(title)}</h2><button class="iconbtn" data-act="close" aria-label="Close">${I.close}</button></div><div class="sheet-b" id="sheet-b">${body}</div>${foot ? `<div class="sheet-f" id="sheet-f">${foot}</div>` : ''}</div></div>`;
 }
-const closeSheet = () => { rcCtl?.abort(); $('#sheet-root').innerHTML = ''; };
+const closeSheet = () => { rcCtl?.abort(); try { vqKill(); } catch (e) {} $('#sheet-root').innerHTML = ''; };
 function toast(msg, action) {
   const id = uid();
   $('#toast-root').innerHTML = `<div class="toast" role="status" data-id="${id}">${esc(msg)}${action ? `<button data-act="toastact">${esc(action.label)}</button>` : ''}</div>`;
@@ -2243,12 +2245,97 @@ function voiceOpen(p) {
   }
 }
 function quickAdd(text) {
-  const p = parsePhrase(text);
-  if (!p.raw) { toast('Say or type something like “Reef 75 home”.'); return; }
+  const raw = String(text || '').trim();
+  if (!raw) { toast('Say or type something like “Reef 75 home”.'); return; }
+  const segs = voiceSegments(raw);
+  if (segs.length > 1) { voiceReview(segs); return; }   // one phrase, several expenses: review them together
+  const p = parsePhrase(raw);
   if (p.amount == null && !p.note) { toast('Couldn’t read an amount or a note in that.'); return; }
   voiceOpen(p);
 }
-const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false, dead: false };
+// ---------- one phrase, several expenses ----------
+const VQ_SPLIT = new Set(['و','ثم','بعدين','وبعدين','كمان','وكمان','أو','او','and','then','or','also','&','+','،',',','؛',';','.','!','?']);
+function voiceSegments(raw) {
+  const toks = String(raw || '')
+    .replace(/[\n\r]+/g, ' ، ')
+    .replace(/([،,؛;.!?])(?=\s|$)/g, ' $1 ')
+    .replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  const out = []; let cur = [];
+  const flush = () => { const t = cur.join(' ').replace(/^[\s،,؛;.!?]+|[\s،,؛;.!?]+$/g, '').trim(); if (t) out.push(t); cur = []; };
+  for (const tok of toks) {
+    if (VQ_SPLIT.has(tok.toLowerCase())) { flush(); continue; }
+    let t = tok;
+    if (t.length > 2 && t[0] === 'و') {          // Arabic "و" glued to the next word: ريف 75 ولبن 30
+      const rest = t.slice(1);
+      const known = NUM_LOOK[arN(rest)] != null || WAL_LOOK[arN(rest)] != null || FILLER.has(arN(rest));
+      if (!known && cur.length && parsePhrase(cur.join(' ')).amount != null) { flush(); t = rest; }
+    }
+    cur.push(t);
+  }
+  flush();
+  return out.length ? out : [String(raw || '').trim()];
+}
+function voiceRows(segs) {
+  const c = curCycle();
+  const said = segs.map(t => parsePhrase(t).wallet);           // wallets he actually named, segment by segment
+  const near = i => {                                         // a wallet named once carries to the segments that skip it
+    if (said[i]) return said[i];
+    for (let k = i - 1; k >= 0; k--) if (said[k]) return said[k];
+    for (let k = i + 1; k < said.length; k++) if (said[k]) return said[k];
+    return null;
+  };
+  return segs.map((text, i) => {
+    const p = parsePhrase(text);
+    const guess = p.wallet ? null : classify(p.note || '');   // the same classify the scan route runs
+    const wallet = p.wallet || near(i) || (guess && guess.w) || S.lastWallet;
+    const it = p.note ? matchItem(c, wallet, p.note) : null;  // the same planned-item match the scan route runs
+    return { id: 'vr' + i + uid(), raw: text, note: p.note || '', amount: p.amount, wallet,
+      itemId: it ? it.id : null, why: it ? 'counts toward ' + it.name : (p.wallet ? '' : near(i) ? 'same wallet as the rest of the phrase' : guess && guess.w ? 'routed to ' + WL[wallet].label : '') };
+  });
+}
+function voiceReview(segs) { S._vrows = voiceRows(segs); voiceRender(); }
+function voiceRender() {
+  const rows = S._vrows || [], c = curCycle();
+  const pool = w => w === 'home' ? listItems(c) : w === 'utilities' ? billItems(c) : [];
+  const on = rows.filter(r => r.amount != null);
+  openSheet('Voice entry · ' + rows.length + ' expenses', `<div class="banner sand" style="margin-bottom:2px"><b>Check before saving.</b> I heard ${rows.length} expenses. Fix an amount, move a wallet, or drop one, then confirm the lot.</div>
+    ${rows.map(r => { const w = WL[r.wallet], pl = pool(r.wallet);
+      return `<div class="vqrow" style="--wc:${w.color}">
+        <div style="display:flex;gap:8px;align-items:center">
+          <input class="inp" data-vnote="${r.id}" value="${esc(r.note)}" placeholder="What was it?" style="flex:1;min-width:0" aria-label="Note">
+          <input class="amt num${r.amount == null ? ' vq-need' : ''}" data-vamt="${r.id}" inputmode="decimal" value="${r.amount == null ? '' : r.amount}" placeholder="0" style="width:92px" aria-label="Amount">
+          <button class="iconbtn" data-act="vdrop" data-v="${r.id}" aria-label="Remove this one">${I.close}</button>
+        </div>
+        <div class="why">${esc(r.raw)}${r.why ? ' · ' + esc(r.why) : ''}</div>
+        <div class="mini">${WALLETS.map(x => `<button class="${r.wallet === x.k ? 'on' : ''}" style="--wc:${x.color}" data-act="vwallet" data-v="${r.id}|${x.k}"><span class="dot"></span>${x.label}</button>`).join('')}</div>
+        ${pl.length ? `<select class="inp" data-vitem="${r.id}" style="padding:7px 10px;font-size:14px" aria-label="Planned item"><option value="">Other ${w.label}</option>${pl.map(i => `<option value="${i.id}" ${r.itemId === i.id ? 'selected' : ''}>${esc(i.name)}</option>`).join('')}</select>` : ''}
+      </div>`; }).join('')}`,
+    `<button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="vconfirm" id="vq-confirm">Confirm ${on.length} · ${money2(on.reduce((s,r)=>s+(+r.amount||0),0))}</button>`);
+}
+function vqFoot() {
+  const rows = S._vrows || [], b = $('#vq-confirm'); if (!b) return;
+  const on = rows.filter(r => r.amount != null);
+  b.textContent = 'Confirm ' + on.length + ' · ' + money2(on.reduce((s,r)=>s+(+r.amount||0),0));
+}
+function vqConfirm() {
+  const rows = (S._vrows || []);
+  if (!rows.length) { toast('Nothing to save.'); return; }
+  const blank = rows.find(r => !(r.amount > 0));
+  if (blank) { const el = $('[data-vamt="' + blank.id + '"]'); if (el) { el.classList.add('vq-need'); try { el.focus(); } catch (e) {} } toast('Add the amount for “' + (blank.note || 'this one') + '”.'); return; }
+  const rid = 'r' + uid(), ts = Date.now(), added = [];
+  for (const r of rows) {
+    const e = { id: 'e' + uid(), date: todayKey(), wallet: r.wallet, amount: +r.amount, note: r.note, receipt: rid, ts };
+    if (r.itemId) { e.itemId = r.itemId; const it = itemById(r.itemId); if (it && it.group !== 'bills' && it.qty) it.bought = (+it.bought || 0) + 1; }
+    S.data.entries.push(e); added.push(e.id);
+  }
+  const tot = rows.reduce((s, r) => s + (+r.amount || 0), 0);
+  S._vrows = [];
+  save(); closeSheet(); render();
+  toast('Added ' + rows.length + ' expenses · ' + money(tot), { label: 'Undo', fn: () => { S.data.entries = S.data.entries.filter(e => !added.includes(e.id)); save(); render(); } });
+}
+const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false, dead: false, busy: false, seq: 0, sil: null, cap: null, arm: null, heard: '' };
+const VQ_SILENCE_MS = 6000;    // quiet this long and we finalise whatever was heard
+const VQ_MAX_MS = 20000;       // hard stop, so the mic can never sit listening forever
 function vqSupported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); }
 function vqInApp() { try { return /Telegram|FBAN|FBAV|FB_IAB|Instagram|Line\/|MicroMessenger/i.test(navigator.userAgent || ''); } catch (e) { return false; } }
 const VQ_ERR = {
@@ -2258,9 +2345,51 @@ const VQ_ERR = {
   'network': 'The voice service didn’t answer. Type it below, or use the 🎤 on your keyboard.',
   'language-not-supported': 'This browser can’t listen in that language. Try the other one, or type it below.'
 };
+function vqSetLive(on) {
+  VQ.live = on;
+  const b = $('#vq-mic');
+  if (b && !b.disabled) {
+    if (VQ.busy) { b.textContent = '■ Stop listening'; b.classList.add('danger'); b.classList.remove('primary'); }
+    else { b.textContent = '🎙 Tap and say it'; b.classList.remove('danger'); b.classList.add('primary'); }
+  }
+  const st = $('#vq-state');
+  if (st && !VQ.dead) {
+    if (on) st.innerHTML = '<span class="vq-live"><i></i>Listening in ' + (VQ.lang === 'ar-EG' ? 'Arabic' : 'English') + '</span>';
+    else if (VQ.busy) st.textContent = 'Starting the mic…';
+    else st.innerHTML = '';
+  }
+}
+function vqKill() {   // detach and abort whatever instance is live, and stale-out its callbacks
+  VQ.seq++;
+  const r = VQ.rec; VQ.rec = null;
+  VQ.busy = false; VQ.live = false;
+  clearTimeout(VQ.sil); VQ.sil = null;
+  clearTimeout(VQ.cap); VQ.cap = null;
+  clearTimeout(VQ.arm); VQ.arm = null;
+  if (r) {
+    r.onstart = r.onresult = r.onerror = r.onend = r.onspeechstart = r.onspeechend = null;
+    try { r.abort(); } catch (e) {}
+  }
+  vqSetLive(false);
+}
+function vqStop() {   // the visible Stop control
+  const heard = String(VQ.heard || '').trim();
+  vqKill();
+  const st = $('#vq-state');
+  if (st && !VQ.dead) st.textContent = heard ? 'Stopped. Tap “Open confirm sheet” to use what it heard, or say it again.' : 'Stopped. Tap and say it again, or type it below.';
+  const i = $('#vq-in'); if (i && heard) i.value = heard;
+}
+function vqFinish(why, txt) {   // one final result, quiet, or the cap: stop the mic, then route what we heard
+  const heard = String(txt || VQ.heard || '').trim();
+  vqKill();
+  if (heard) { quickAdd(heard); return; }
+  const st = $('#vq-state');
+  if (st && !VQ.dead) st.textContent = why === 'cap' ? 'That took too long, so I stopped the mic. Tap and say it again, or type it below.' : 'Nothing heard. Tap and say it again, or type it below.';
+  const i = $('#vq-in'); if (i) { try { i.focus(); } catch (e) {} }
+}
 function vqDead(msg) {   // the mic cannot work here: say why, disable the button, put the cursor in the box
-  VQ.dead = true;   // set before vqStop so the trailing onend cannot wipe the message
-  vqStop();
+  VQ.dead = true;   // set before the kill so the trailing onend cannot wipe the message
+  vqKill();
   const mic = $('#vq-mic');
   if (mic) {
     mic.disabled = true;
@@ -2278,42 +2407,65 @@ function vqDead(msg) {   // the mic cannot work here: say why, disable the butto
   const i = $('#vq-in');
   if (i) { try { i.focus(); const n = i.value.length; i.setSelectionRange(n, n); } catch (e) {} }
 }
-function vqSetLive(on) {
-  VQ.live = on;
-  const b = $('#vq-mic'); if (b && !b.disabled) { b.textContent = on ? '● Listening… tap to stop' : '🎙 Tap and say it'; b.classList.toggle('primary', !on); }
-  const st = $('#vq-state'); if (st && !VQ.dead) st.innerHTML = on ? '<span class="vq-live"><i></i>Listening in ' + (VQ.lang === 'ar-EG' ? 'Arabic' : 'English') + '</span>' : '';
-}
-function vqStop() { try { VQ.rec && VQ.rec.stop(); } catch (e) {} VQ.rec = null; vqSetLive(false); }
 function vqListen() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { vqDead('This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'); return; }
   if (vqInApp()) { vqDead('Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.'); return; }
-  vqStop();
+  vqKill();                       // never let two recognisers overlap
+  const my = VQ.seq;
   let r;
   try { r = new SR(); } catch (e) { vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.'); return; }
-  VQ.rec = r; VQ.tried = false;
+  VQ.rec = r; VQ.busy = true; VQ.tried = false; VQ.heard = '';
+  const mine = () => my === VQ.seq && VQ.rec === r;
+  const arm = () => { clearTimeout(VQ.sil); VQ.sil = setTimeout(() => { if (mine()) vqFinish('silence'); }, VQ_SILENCE_MS); };
   r.lang = VQ.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
-  r.onstart = () => { VQ.tried = true; vqSetLive(true); };
+  r.onstart = () => { if (!mine()) return; VQ.tried = true; vqSetLive(true); arm(); };
+  r.onspeechstart = () => { if (mine()) arm(); };
+  r.onspeechend = () => { if (mine()) arm(); };
+  r.onresult = ev => {
+    if (!mine()) return;
+    let txt = '', fin = false;
+    for (let i = ev.resultIndex; i < ev.results.length; i++) { txt += ev.results[i][0].transcript; if (ev.results[i].isFinal) fin = true; }
+    txt = txt.trim();
+    if (txt) {
+      VQ.heard = txt;
+      const inp = $('#vq-in'); if (inp) inp.value = txt;
+      const out = $('#vq-out'); if (out) out.textContent = '“' + txt + '”';
+    }
+    if (fin && txt) { vqFinish('final', txt); return; }
+    arm();
+  };
   r.onerror = ev => {
+    if (!mine()) return;
     const code = (ev && ev.error) || 'unknown';
-    if (code === 'aborted') { vqSetLive(false); return; }
-    if (code === 'no-speech') { vqSetLive(false); const st = $('#vq-state'); if (st) st.textContent = 'Nothing heard. Tap and say it again, or type it below.'; return; }
+    if (code === 'aborted') { vqKill(); return; }
+    if (code === 'no-speech') { vqKill(); const st = $('#vq-state'); if (st && !VQ.dead) st.textContent = 'Nothing heard. Tap and say it again, or type it below.'; return; }
     vqDead(VQ_ERR[code] || ('Voice stopped (' + code + '). Type it below, or use the 🎤 on your keyboard.'));
   };
-  r.onresult = ev => {
-    let txt = '';
-    for (let i = ev.resultIndex; i < ev.results.length; i++) txt += ev.results[i][0].transcript;
-    txt = txt.trim();
-    const inp = $('#vq-in'); if (inp) inp.value = txt;
-    const out = $('#vq-out'); if (out && txt) out.textContent = '“' + txt + '”';
-    if (ev.results[ev.results.length - 1].isFinal && txt) { vqSetLive(false); quickAdd(txt); }
+  r.onend = () => {               // ended without a final result: use what was heard, else say so
+    if (!mine()) return;
+    if (String(VQ.heard || '').trim()) { vqFinish('end', VQ.heard); return; }
+    vqKill();
+    const st = $('#vq-state'); if (st && !VQ.dead) st.textContent = 'Nothing heard. Tap and say it again, or type it below.';
   };
-  r.onend = () => { VQ.rec = null; vqSetLive(false); };
-  try { r.start(); } catch (e) { vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.'); return; }
-  setTimeout(() => { if (VQ.rec === r && !VQ.live && !VQ.tried) vqDead('The mic didn’t answer. Type it below, or use the 🎤 on your keyboard.'); }, 4000);
+  const begin = n => {            // a previous recogniser can still be shutting down, so start can throw once
+    if (!mine()) return;
+    try { r.start(); }
+    catch (e) {
+      if (n < 2) { clearTimeout(VQ.arm); VQ.arm = setTimeout(() => begin(n + 1), 350); return; }
+      vqDead('Voice couldn’t start in this browser. Type it below, or use the 🎤 on your keyboard.');
+      return;
+    }
+    clearTimeout(VQ.arm);
+    VQ.arm = setTimeout(() => { if (mine() && !VQ.tried) vqDead('The mic didn’t answer. Type it below, or use the 🎤 on your keyboard.'); }, 5000);
+  };
+  VQ.cap = setTimeout(() => { if (mine()) vqFinish('cap'); }, VQ_MAX_MS);
+  begin(0);
+  vqSetLive(false);   // shows the Stop control while we wait for the mic to start
 }
 function vqSheet() {
   VQ.dead = false;
+  vqKill();
   const sup = vqSupported(), inapp = vqInApp(), typeFirst = !sup || inapp;
   const why = !sup ? 'This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'
     : 'Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.';
@@ -2330,9 +2482,12 @@ document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const a = el.dataset.act, v = el.dataset.v;
   if (a === 'voice') { vqSheet(); return; }
-  if (a === 'vqlisten') { VQ.live ? vqStop() : vqListen(); return; }
+  if (a === 'vqlisten') { VQ.busy ? vqStop() : vqListen(); return; }
   if (a === 'vqlang') { VQ.lang = v; vqSheet(); return; }
   if (a === 'vqopen') { const i = $('#vq-in'); quickAdd(i ? i.value : ''); return; }
+  if (a === 'vwallet') { const [id, w] = v.split('|'); const r = (S._vrows || []).find(x => x.id === id); if (r) { r.wallet = w; const c = curCycle(); r.itemId = matchItem(c, w, r.note)?.id || null; const it = r.itemId ? itemById(r.itemId) : null; r.why = it ? 'counts toward ' + it.name : ''; voiceRender(); } return; }
+  if (a === 'vdrop') { S._vrows = (S._vrows || []).filter(x => x.id !== v); if (!S._vrows.length) { closeSheet(); return; } voiceRender(); return; }
+  if (a === 'vconfirm') { vqConfirm(); return; }
 });
 document.addEventListener('submit', e => {
   if (e.target.id !== 'qa-form') return;
@@ -2402,6 +2557,7 @@ document.addEventListener('click', e => {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.dataset?.calc) { const v = calc(t.value), out = document.getElementById(t.dataset.calc); if (out) out.textContent = isExpr(t.value) ? (isNaN(v) || v == null ? 'check the sum' : '= ' + money(v)) : ''; }
+  if (t.dataset?.vamt) { const r = (S._vrows || []).find(x => x.id === t.dataset.vamt); const v2 = calc(t.value); if (r) { r.amount = v2 == null || isNaN(v2) ? null : v2; t.classList.toggle('vq-need', r.amount == null); vqFoot(); } }
   if (t.dataset?.pamt) { const p = S._props.find(x => x.id === t.dataset.pamt); const v = calc(t.value); if (p && v != null && !isNaN(v)) { p.amount = v; const on = S._props.filter(x => x.on); $('#sheet-f [data-act=pconfirm]').textContent = `Confirm ${on.length} · ${money(on.reduce((s,x)=>s+(+x.amount),0))}`; } }
 });
 document.addEventListener('change', e => {
@@ -2410,6 +2566,8 @@ document.addEventListener('change', e => {
   if (t.dataset?.tog) $('#' + t.dataset.tog).hidden = t.checked;
   if (t.dataset?.pon) { const p = S._props.find(x => x.id === t.dataset.pon); if (p) { p.on = t.checked; renderProposals(); } }
   if (t.dataset?.pitem) { const p = S._props.find(x => x.id === t.dataset.pitem); if (p) p.itemId = t.value || null; }
+  if (t.dataset?.vitem) { const r = (S._vrows || []).find(x => x.id === t.dataset.vitem); if (r) r.itemId = t.value || null; }
+  if (t.dataset?.vnote) { const r = (S._vrows || []).find(x => x.id === t.dataset.vnote); if (r) { r.note = t.value; const c = curCycle(); r.itemId = matchItem(c, r.wallet, r.note)?.id || null; const it = r.itemId ? itemById(r.itemId) : null; r.why = it ? 'counts toward ' + it.name : ''; voiceRender(); } }
   if (t.id === 'csv-file' && t.files[0]) { t.files[0].text().then(importCsv); t.value = ''; }
 });
 document.addEventListener('submit', e => {
@@ -2438,4 +2596,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-    </html>
+</html>
