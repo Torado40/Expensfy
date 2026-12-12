@@ -2244,7 +2244,7 @@ function quickAdd(text) {
   if (p.amount == null && !p.note) { toast('Couldn’t read an amount or a note in that.'); return; }
   voiceOpen(p);
 }
-const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false };
+const VQ = { lang: 'ar-EG', rec: null, live: false, tried: false, dead: false };
 function vqSupported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); }
 function vqInApp() { try { return /Telegram|FBAN|FBAV|FB_IAB|Instagram|Line\/|MicroMessenger/i.test(navigator.userAgent || ''); } catch (e) { return false; } }
 const VQ_ERR = {
@@ -2255,6 +2255,7 @@ const VQ_ERR = {
   'language-not-supported': 'This browser can’t listen in that language. Try the other one, or type it below.'
 };
 function vqDead(msg) {   // the mic cannot work here: say why, disable the button, put the cursor in the box
+  VQ.dead = true;   // set before vqStop so the trailing onend cannot wipe the message
   vqStop();
   const mic = $('#vq-mic');
   if (mic) {
@@ -2276,7 +2277,7 @@ function vqDead(msg) {   // the mic cannot work here: say why, disable the butto
 function vqSetLive(on) {
   VQ.live = on;
   const b = $('#vq-mic'); if (b && !b.disabled) { b.textContent = on ? '● Listening… tap to stop' : '🎙 Tap and say it'; b.classList.toggle('primary', !on); }
-  const st = $('#vq-state'); if (st) st.innerHTML = on ? '<span class="vq-live"><i></i>Listening in ' + (VQ.lang === 'ar-EG' ? 'Arabic' : 'English') + '</span>' : '';
+  const st = $('#vq-state'); if (st && !VQ.dead) st.innerHTML = on ? '<span class="vq-live"><i></i>Listening in ' + (VQ.lang === 'ar-EG' ? 'Arabic' : 'English') + '</span>' : '';
 }
 function vqStop() { try { VQ.rec && VQ.rec.stop(); } catch (e) {} VQ.rec = null; vqSetLive(false); }
 function vqListen() {
@@ -2308,6 +2309,7 @@ function vqListen() {
   setTimeout(() => { if (VQ.rec === r && !VQ.live && !VQ.tried) vqDead('The mic didn’t answer. Type it below, or use the 🎤 on your keyboard.'); }, 4000);
 }
 function vqSheet() {
+  VQ.dead = false;
   const sup = vqSupported(), inapp = vqInApp(), typeFirst = !sup || inapp;
   const why = !sup ? 'This browser has no voice capture. Type it below, or use the 🎤 on your keyboard.'
     : 'Voice is blocked inside Telegram and other in-app browsers. Type it below, or use the 🎤 on your keyboard. For the mic itself, open the page in Chrome or Safari.';
@@ -2432,4 +2434,4 @@ load(); ensureCurrent(); render();
 })();
 </script>
 </body>
-</html>
+      </html>
