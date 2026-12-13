@@ -2347,6 +2347,14 @@ function vqLangChain() {   // iOS speech sometimes refuses a regional Arabic tag
   if (/^en/i.test(VQ.lang)) return ['en'].filter(x => x !== VQ.lang);
   return [];
 }
+function vqNextTag() {   // the next language tag to try on the following tap, or null when there is none left
+  const tags = ['ar-EG', 'ar', 'ar-SA'];
+  const i = tags.indexOf(VQ.lang);
+  return i >= 0 && i < tags.length - 1 ? tags[i + 1] : null;
+}
+function vqLive(note) {   // the small line: take number, did onstart fire, did any result arrive
+  vqSay('Take ' + VQ.take + ' · started: ' + (VQ.tried ? 'yes' : 'no') + ' · result: ' + (VQ.heard ? 'yes' : 'no') + (note ? ' · ' + note : ''));
+}
 function vqIOS() {   // iPhone/iPad: every iOS browser is WebKit
   try {
     const ua = navigator.userAgent || '';
@@ -2452,7 +2460,7 @@ function vqStart(r) {
   const arm = () => { clearTimeout(VQ.sil); VQ.sil = setTimeout(() => { if (mine()) vqFinish('silence'); }, VQ_SILENCE_MS); };
   // handlers are re-attached on every attempt, on the same instance
   r.lang = VQ.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
-  r.onstart = () => { if (!mine()) return; VQ.tried = true; vqSetLive(true); vqSay('Listening in ' + vqLangName() + ' · take ' + VQ.take + ' · no speech yet'); arm(); };
+  r.onstart = () => { if (!mine()) return; VQ.tried = true; vqSetLive(true); vqLive('listening in ' + vqLangName()); arm(); };
   r.onspeechstart = () => { if (mine()) { vqSay('Hearing you…'); arm(); } };
   r.onspeechend = () => { if (mine()) { vqSay('Waiting for the result…'); arm(); } };
   r.onresult = ev => {
@@ -2464,7 +2472,7 @@ function vqStart(r) {
       VQ.heard = txt;
       const inp = $('#vq-in'); if (inp) inp.value = txt;
       const out = $('#vq-out'); if (out) out.textContent = '“' + txt + '”';
-      vqSay('Take ' + VQ.take + ' · heard: “' + txt + '”' + (fin ? ' · final' : ' · still listening'));
+      vqLive('“' + txt + '”' + (fin ? ' · final' : ''));
     }
     if (fin && txt) { vqFinish('final', txt); return; }
     arm();
@@ -2498,7 +2506,7 @@ function vqStart(r) {
   };
   VQ.cap = setTimeout(() => { if (mine()) vqFinish('cap'); }, VQ_MAX_MS);   // armed once here; only a kill clears it
   arm();   // the quiet timer runs from the start too, so it fires even if no recognition event ever arrives
-  vqSay('Opening the mic…');
+  vqLive('opening the mic');
   vqSetLive(false);
   const begin = n => {            // a take that is still shutting down can make start() throw
     if (!mine()) return;
@@ -2526,12 +2534,70 @@ function vqFresh() {   // last resort: an instance that never sent its end canno
     return VQ.rec;
   } catch (e) { return null; }
 }
+function vqListenIOS() {   // iOS: start() must run inside the tap, and a used instance stays dead, so build a new one every take
+  vqKill();                // stale-out the old take and abort whatever it left running
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { vqDead('This browser has no voice capture. Type it in the box below.'); return; }
+  let r = null;
+  try { r = new SR(); } catch (e) { vqDead('Mic error: ' + ((e && e.name) || 'no-instance') + ' · the mic could not be created. Tap the mic again.'); return; }
+  VQ.rec = r;
+  VQ.gen++; const my = VQ.gen;
+  VQ.busy = true; VQ.heard = ''; VQ.tried = false;
+  const mine = () => my === VQ.gen;
+  const arm = () => { clearTimeout(VQ.sil); VQ.sil = setTimeout(() => { if (mine()) vqFinish('silence'); }, VQ_SILENCE_MS); };
+  r.lang = VQ.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
+  r.onstart = () => { if (!mine()) return; VQ.tried = true; vqSetLive(true); vqLive('listening in ' + vqLangName()); arm(); };
+  r.onspeechstart = () => { if (mine()) { vqLive('hearing you'); arm(); } };
+  r.onspeechend = () => { if (mine()) { vqLive('waiting for the result'); arm(); } };
+  r.onresult = ev => {
+    if (!mine()) return;
+    let txt = '', fin = false;
+    for (let i = ev.resultIndex; i < ev.results.length; i++) { txt += ev.results[i][0].transcript; if (ev.results[i].isFinal) fin = true; }
+    txt = txt.trim();
+    if (txt) {
+      VQ.heard = txt;
+      const inp = $('#vq-in'); if (inp) inp.value = txt;
+      const out = $('#vq-out'); if (out) out.textContent = '“' + txt + '”';
+      vqLive('“' + txt + '”' + (fin ? ' · final' : ''));
+    }
+    if (fin && txt) { vqFinish('final', txt); return; }
+    arm();
+  };
+  r.onerror = ev => {
+    const code = (ev && ev.error) || 'unknown';
+    if (!mine()) return;
+    if (code === 'aborted') { vqKill(); return; }
+    if (code === 'no-speech') { vqKill(); vqSay('Mic error: no-speech · nothing was heard (take ' + VQ.take + ', started: ' + (VQ.tried ? 'yes' : 'no') + ', result: no). Tap the mic and say it again, or type it below.', true); return; }
+    if (code === 'language-not-supported' || code === 'service-not-allowed') {
+      const nx = vqNextTag();
+      if (nx) { VQ.lang = nx; vqKill(); vqSay('Mic error: ' + code + ' · tap the mic again and I’ll listen in ' + nx + '.', true); return; }
+      vqDead('Voice isn’t supported on this phone (Mic error: ' + code + '). Type it in the box below, or turn on keyboard dictation in Settings.');
+      return;
+    }
+    vqDead('Mic error: ' + code + ' · ' + (VQ_ERR[code] || 'the mic stopped.') + ' Tap the mic again, or type it in the box below.');
+  };
+  r.onend = () => {
+    VQ.ended++;
+    if (!mine()) return;
+    if (String(VQ.heard || '').trim()) { vqFinish('end', VQ.heard); return; }
+    vqKill();
+    vqSay('The mic ended without a word (take ' + VQ.take + ', started: ' + (VQ.tried ? 'yes' : 'no') + ', result: no). Tap the mic again, or type it below.', true);
+  };
+  VQ.cap = setTimeout(() => { if (mine()) vqFinish('cap'); }, VQ_MAX_MS);
+  arm();
+  vqLive('opening the mic');
+  vqSetLive(false);
+  try { r.start(); }                       // same synchronous stack as the tap, which is what iOS requires
+  catch (e) { vqKill(); vqSay('Mic error: ' + ((e && e.name) || 'start-failed') + ' · the mic did not start. Tap the mic again.', true); return; }
+  VQ.arm = setTimeout(() => { if (mine() && !VQ.tried) vqSay('Mic error: no-start · the mic never answered (take ' + VQ.take + ', started: no, result: no). Tap the mic again.', true); }, 5000);
+}
 function vqListen() {
   if (vqInApp()) { vqDead('This is an in-app browser, where the mic is blocked. Use the 🎤 button below and the mic on your keyboard.'); return; }
+  VQ.take++; VQ.freshened = false;   // one take number per tap
+  VQ.langs = [VQ.lang].concat(vqLangChain()); VQ.langTry = 0;
+  if (vqIOS()) { vqListenIOS(); return; }
   const r = vqRec();
   if (!r) { vqDead('This browser has no voice capture. Use the 🎤 button below and the mic on your keyboard.'); return; }
-  VQ.take++; VQ.freshened = false;   // one take number per tap, and one fresh instance allowed per tap
-  VQ.langs = [VQ.lang].concat(vqLangChain()); VQ.langTry = 0;
   vqKill();                 // stale-out the old attempt, then start the same instance again
   vqWaitThenStart(r);
 }
